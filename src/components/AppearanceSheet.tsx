@@ -54,32 +54,45 @@ export function AppearanceSheet({
 
         <div className="px-5 pb-6 pt-5 space-y-6 pb-safe">
           {/* View Mode */}
-          {canShowOriginalPage && (
-            <section>
-              <h3 className="mb-2 text-xs font-medium text-ink-secondary">Page View</h3>
-              <div className="grid grid-cols-2 gap-1 rounded-xl bg-subtle p-1">
-                {(
-                  [
-                    { id: 'reading', label: 'Reading View' },
-                    { id: 'original', label: 'Original PDF' },
-                  ] as Array<{ id: ReaderViewMode; label: string }>
-                ).map((mode) => (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    onClick={() => onUpdate({ viewMode: mode.id })}
-                    className={`min-h-[40px] rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      preferences.viewMode === mode.id
-                        ? 'bg-elevated text-ink shadow-sm'
-                        : 'text-ink-secondary hover:text-ink'
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
+          <section>
+            <h3 className="mb-2 text-xs font-medium text-ink-secondary">Page View</h3>
+            <div
+              className={`grid gap-1 rounded-xl bg-subtle p-1 ${
+                canShowOriginalPage ? 'grid-cols-3' : 'grid-cols-2'
+              }`}
+            >
+              {(
+                canShowOriginalPage
+                  ? [
+                      { id: 'reading', label: 'Reflowed' },
+                      { id: 'continuous', label: 'Continuous' },
+                      { id: 'original', label: 'Original PDF' },
+                    ]
+                  : [
+                      { id: 'reading', label: 'Reflowed' },
+                      { id: 'continuous', label: 'Continuous' },
+                    ]
+              ).map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => onUpdate({ viewMode: mode.id as ReaderViewMode })}
+                  className={`min-h-[40px] rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    preferences.viewMode === mode.id
+                      ? 'bg-elevated text-ink shadow-sm'
+                      : 'text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </div>
+            {preferences.viewMode === 'continuous' && (
+              <p className="mt-2 text-xs leading-relaxed text-ink-muted">
+                All pages flow in one continuous scroll of clean text—ideal for reading straight through or using iPhone Speak Screen (two-finger swipe down from the top).
+              </p>
+            )}
+          </section>
 
           {/* Theme Swatches */}
           <section>

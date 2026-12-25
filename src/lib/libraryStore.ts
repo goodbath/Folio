@@ -186,7 +186,13 @@ export function loadPreferences(): ReaderPreferences {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return DEFAULT_PREFERENCES;
     const parsed = JSON.parse(raw) as Partial<ReaderPreferences>;
-    return { ...DEFAULT_PREFERENCES, ...parsed };
+    const validViewMode =
+      parsed.viewMode === 'reading' ||
+      parsed.viewMode === 'continuous' ||
+      parsed.viewMode === 'original'
+        ? parsed.viewMode
+        : DEFAULT_PREFERENCES.viewMode;
+    return { ...DEFAULT_PREFERENCES, ...parsed, viewMode: validViewMode };
   } catch {
     return DEFAULT_PREFERENCES;
   }

@@ -1,6 +1,6 @@
 export type ReaderTheme = 'original' | 'quiet' | 'paper' | 'night';
 
-export type ReaderViewMode = 'reading' | 'original';
+export type ReaderViewMode = 'reading' | 'continuous' | 'original';
 
 export type VoiceSource = 'studio' | 'device';
 

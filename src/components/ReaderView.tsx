@@ -66,10 +66,20 @@ export function ReaderView({
   const [isContentsOpen, setIsContentsOpen] = useState(false);
   const [userScrolledAway, setUserScrolledAway] = useState(false);
   const [selectionTarget, setSelectionTarget] = useState<{
+    pageNumber: number;
     sentenceIndex: number;
     wordIndex: number;
     snippet: string;
   } | null>(null);
+  const [continuousRange, setContinuousRange] = useState<{ start: number; end: number }>(() => {
+    const total = pages.length || 1;
+    if (total <= 40) return { start: 1, end: total };
+    const start = Math.max(1, Math.min(total, book.currentPage) - 1);
+    return { start, end: Math.min(total, start + 24) };
+  });
+  const [visibleContinuousPage, setVisibleContinuousPage] = useState<number>(() =>
+    Math.max(1, Math.min(pages.length || 1, book.currentPage))
+  );
 
   const activeSentenceElRef = useRef<HTMLSpanElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
@@ -77,6 +87,9 @@ export function ReaderView({
   const touchStartXRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const didAutoPlayRef = useRef(false);
+
+  const isContinuous = preferences.viewMode === 'continuous';
+  const isTextMode = preferences.viewMode === 'reading' || isContinuous;
 
   const selectedVoice = useMemo(
     () => resolveVoice(preferences.voiceId, deviceVoices),
@@ -88,15 +101,45 @@ export function ReaderView({
     [pages, currentPageNum]
   );
 
+  const continuousPages = useMemo(() => {
+    if (!isContinuous) return [];
+    return pages.filter(
+      (p) => p.pageNumber >= continuousRange.start && p.pageNumber <= continuousRange.end
+    );
+  }, [isContinuous, pages, continuousRange]);
+
+  // Keep continuous window covering currentPageNum when audio auto-advances or jumps
+  useEffect(() => {
+    if (!isContinuous) return;
+    const total = pages.length;
+    if (total <= 40) {
+      setContinuousRange({ start: 1, end: total });
+      return;
+    }
+    setContinuousRange((prev) => {
+      if (currentPageNum >= prev.start && currentPageNum <= prev.end) return prev;
+      const start = Math.max(1, currentPageNum - 1);
+      const end = Math.min(total, start + 24);
+      return { start, end };
+    });
+  }, [isContinuous, currentPageNum, pages.length]);
+
+  useEffect(() => {
+    setVisibleContinuousPage(currentPageNum);
+  }, [currentPageNum]);
+
   const handleChangePage = useCallback(
     (nextPage: number, direction: 'forward' | 'back') => {
       const clamped = Math.max(1, Math.min(pages.length, nextPage));
       setTurnDirection(direction);
       setCurrentPageNum(clamped);
+      setVisibleContinuousPage(clamped);
       setUserScrolledAway(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (!isContinuous) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
     },
-    [pages.length]
+    [isContinuous, pages.length]
   );
 
   const handlePositionChange = useCallback(
@@ -163,10 +206,38 @@ export function ReaderView({
     };
   }, [currentPageNum, player.activeSentenceIndex, player.activeWordIndex, onSaveProgress]);
 
+  // Track visible page label while manually scrolling in Continuous mode
+  useEffect(() => {
+    if (!isContinuous || player.isPlaying) return;
+    const article = articleRef.current;
+    if (!article || typeof IntersectionObserver === 'undefined') return;
+
+    const sections = article.querySelectorAll<HTMLElement>('[data-continuous-page]');
+    if (sections.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => Math.abs(a.boundingClientRect.top) - Math.abs(b.boundingClientRect.top));
+        if (visible.length > 0) {
+          const num = Number(visible[0].target.getAttribute('data-continuous-page'));
+          if (Number.isInteger(num) && num >= 1) {
+            setVisibleContinuousPage(num);
+          }
+        }
+      },
+      { rootMargin: '-15% 0px -65% 0px', threshold: 0 }
+    );
+
+    sections.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [isContinuous, player.isPlaying, continuousRange.start, continuousRange.end]);
+
   // Auto-scroll highlighted sentence comfortably into the middle third of the screen
   useEffect(() => {
     if (!preferences.autoScroll || !player.isPlaying || userScrolledAway) return;
-    if (preferences.viewMode !== 'reading') return;
+    if (!isTextMode) return;
     const el = activeSentenceElRef.current;
     if (!el) return;
 
@@ -185,7 +256,7 @@ export function ReaderView({
     player.isPlaying,
     currentPageNum,
     preferences.autoScroll,
-    preferences.viewMode,
+    isTextMode,
     userScrolledAway,
   ]);
 
@@ -219,8 +290,12 @@ export function ReaderView({
       if (wordEl) {
         const sIdx = Number(wordEl.getAttribute('data-sentence-index'));
         const wIdx = Number(wordEl.getAttribute('data-word-index'));
+        const pAttr = Number(wordEl.getAttribute('data-page-number'));
+        const targetPage =
+          Number.isInteger(pAttr) && pAttr >= 1 ? pAttr : currentPageNum;
         if (Number.isInteger(sIdx) && sIdx >= 0 && Number.isInteger(wIdx) && wIdx >= 0) {
           setSelectionTarget({
+            pageNumber: targetPage,
             sentenceIndex: sIdx,
             wordIndex: wIdx,
             snippet: rawText.slice(0, 46),
@@ -229,22 +304,26 @@ export function ReaderView({
         }
       }
 
-      // Fallback: match selected snippet against current page sentences
-      const matched = findPositionForSelection(currentPage, rawText);
-      if (matched) {
-        setSelectionTarget({
-          sentenceIndex: matched.sentenceIndex,
-          wordIndex: matched.wordIndex,
-          snippet: rawText.slice(0, 46),
-        });
-      } else {
-        setSelectionTarget(null);
+      // Fallback: match selected snippet against current or visible continuous pages
+      const searchPages = isContinuous ? continuousPages : [currentPage];
+      for (const page of searchPages) {
+        const matched = findPositionForSelection(page, rawText);
+        if (matched) {
+          setSelectionTarget({
+            pageNumber: page.pageNumber,
+            sentenceIndex: matched.sentenceIndex,
+            wordIndex: matched.wordIndex,
+            snippet: rawText.slice(0, 46),
+          });
+          return;
+        }
       }
+      setSelectionTarget(null);
     };
 
     document.addEventListener('selectionchange', handleSelectionChange);
     return () => document.removeEventListener('selectionchange', handleSelectionChange);
-  }, [currentPage]);
+  }, [currentPage, currentPageNum, isContinuous, continuousPages]);
 
   // Detect manual scrolling while playing so the reader never fights the user's thumb
   useEffect(() => {
@@ -268,6 +347,23 @@ export function ReaderView({
   const jumpToPage = useCallback(
     (pageNumber: number) => {
       const clamped = Math.max(1, Math.min(pages.length, pageNumber));
+      if (isContinuous) {
+        setCurrentPageNum(clamped);
+        setVisibleContinuousPage(clamped);
+        setUserScrolledAway(false);
+        player.setActiveSentenceSilently(0);
+        onSaveProgress(clamped, 0);
+        if (player.isPlaying) {
+          player.playFrom(clamped, 0);
+        }
+        window.setTimeout(() => {
+          const target = articleRef.current?.querySelector<HTMLElement>(
+            `[data-continuous-page="${clamped}"]`
+          );
+          target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 50);
+        return;
+      }
       if (clamped === currentPageNum) return;
       const dir = clamped > currentPageNum ? 'forward' : 'back';
       handleChangePage(clamped, dir);
@@ -277,7 +373,7 @@ export function ReaderView({
         player.playFrom(clamped, 0);
       }
     },
-    [currentPageNum, handleChangePage, onSaveProgress, pages.length, player]
+    [currentPageNum, handleChangePage, isContinuous, onSaveProgress, pages.length, player]
   );
 
   // Keyboard shortcuts on desktop (Space = play/pause, Left/Right = turn page, Esc = close sheets)
@@ -321,6 +417,11 @@ export function ReaderView({
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
+    if (isContinuous) {
+      touchStartXRef.current = null;
+      touchStartYRef.current = null;
+      return;
+    }
     if (touchStartXRef.current === null || touchStartYRef.current === null) return;
     const dx = e.changedTouches[0].clientX - touchStartXRef.current;
     const dy = e.changedTouches[0].clientY - touchStartYRef.current;
@@ -367,6 +468,150 @@ export function ReaderView({
     }
   };
 
+  const displayPageNum = isContinuous && !player.isPlaying ? visibleContinuousPage : currentPageNum;
+
+  const renderReflowedPage = (page: BookPage) => {
+    const isPageActive = page.pageNumber === currentPageNum;
+
+    if (page.paragraphs.length === 0) {
+      return (
+        <div className="rounded-2xl border border-hairline bg-elevated p-8 text-center font-sans">
+          <p className="text-base font-medium text-ink">
+            No selectable text on page {page.pageNumber}
+          </p>
+          <p className="mt-1.5 text-sm text-ink-secondary">
+            This page appears to be an image or blank sheet.
+          </p>
+          {pdfBuffer && (
+            <button
+              type="button"
+              onClick={() => {
+                setCurrentPageNum(page.pageNumber);
+                onUpdatePreferences({ viewMode: 'original' });
+              }}
+              className="mt-5 inline-flex min-h-[42px] items-center rounded-full bg-accent px-5 text-sm font-medium text-accent-ink cursor-pointer"
+            >
+              View Original Page
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-6">
+        {page.paragraphs.map((paragraph) => {
+          if (paragraph.isHeading) {
+            const headingSentence = paragraph.sentences[0];
+            const isActiveHeading =
+              isPageActive &&
+              headingSentence &&
+              headingSentence.index === player.activeSentenceIndex;
+
+            return (
+              <h2
+                key={paragraph.index}
+                className="pt-2 font-serif text-[1.4em] font-semibold leading-snug tracking-tight text-ink text-balance"
+              >
+                {headingSentence && (
+                  <span
+                    ref={isActiveHeading ? activeSentenceElRef : null}
+                    className={`transition-colors ${
+                      isActiveHeading
+                        ? 'book-highlight-sentence'
+                        : 'hover:bg-subtle/70 rounded'
+                    }`}
+                  >
+                    {headingSentence.words.map((word, wIdx) => {
+                      const isActiveWord =
+                        isActiveHeading && wIdx === player.activeWordIndex;
+                      return (
+                        <span key={wIdx}>
+                          <span
+                            data-page-number={page.pageNumber}
+                            data-sentence-index={headingSentence.index}
+                            data-word-index={wIdx}
+                            onClick={() => {
+                              if (window.getSelection()?.toString().trim()) return;
+                              setCurrentPageNum(page.pageNumber);
+                              player.playFrom(
+                                page.pageNumber,
+                                headingSentence.index,
+                                wIdx
+                              );
+                            }}
+                            className={`cursor-pointer rounded-[3px] ${
+                              isActiveWord
+                                ? 'book-highlight-word'
+                                : 'hover:bg-amber-300/30'
+                            }`}
+                          >
+                            {word.text}
+                          </span>
+                          {wIdx < headingSentence.words.length - 1 ? ' ' : ''}
+                        </span>
+                      );
+                    })}
+                  </span>
+                )}
+              </h2>
+            );
+          }
+
+          return (
+            <p key={paragraph.index} className="text-ink/95">
+              {paragraph.sentences.map((sentence, sLocalIdx) => {
+                const isActiveSentence =
+                  isPageActive && sentence.index === player.activeSentenceIndex;
+
+                return (
+                  <span key={sentence.index}>
+                    <span
+                      ref={isActiveSentence ? activeSentenceElRef : null}
+                      className={`rounded-[4px] transition-colors ${
+                        isActiveSentence
+                          ? 'book-highlight-sentence'
+                          : 'hover:bg-subtle/60'
+                      }`}
+                    >
+                      {sentence.words.map((word, wIdx) => {
+                        const isActiveWord =
+                          isActiveSentence && wIdx === player.activeWordIndex;
+                        return (
+                          <span key={wIdx}>
+                            <span
+                              data-page-number={page.pageNumber}
+                              data-sentence-index={sentence.index}
+                              data-word-index={wIdx}
+                              onClick={() => {
+                                if (window.getSelection()?.toString().trim()) return;
+                                setCurrentPageNum(page.pageNumber);
+                                player.playFrom(page.pageNumber, sentence.index, wIdx);
+                              }}
+                              className={`cursor-pointer rounded-[3px] ${
+                                isActiveWord
+                                  ? 'book-highlight-word'
+                                  : 'hover:bg-amber-300/30'
+                              }`}
+                            >
+                              {word.text}
+                            </span>
+                            {wIdx < sentence.words.length - 1 ? ' ' : ''}
+                          </span>
+                        );
+                      })}
+                    </span>
+                    {sLocalIdx < paragraph.sentences.length - 1 ? ' ' : ''}
+                  </span>
+                );
+              })}
+            </p>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <div className="min-h-[100dvh] bg-canvas text-ink transition-colors duration-200">
       {/* Compact Sticky Top Bar (48px — respects 15% mobile sticky cap with docked mini-player) */}
@@ -401,7 +646,8 @@ export function ReaderView({
               {book.title}
             </span>
             <span className="text-[11px] text-ink-muted tabular-nums leading-tight">
-              Page {currentPageNum} of {pages.length}
+              Page {displayPageNum} of {pages.length}
+              {isContinuous ? ' · Continuous' : ''}
             </span>
           </button>
 
@@ -432,8 +678,8 @@ export function ReaderView({
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
-        {/* Subtle Desktop Margin Page Turn Chevrons */}
-        {currentPageNum > 1 && (
+        {/* Subtle Desktop Margin Page Turn Chevrons (single-page modes) */}
+        {!isContinuous && currentPageNum > 1 && (
           <button
             type="button"
             onClick={() => jumpToPage(currentPageNum - 1)}
@@ -443,7 +689,7 @@ export function ReaderView({
             <ChevronLeft className="h-5 w-5" />
           </button>
         )}
-        {currentPageNum < pages.length && (
+        {!isContinuous && currentPageNum < pages.length && (
           <button
             type="button"
             onClick={() => jumpToPage(currentPageNum + 1)}
@@ -483,11 +729,11 @@ export function ReaderView({
         {/* Animated Page Container */}
         <article
           ref={articleRef}
-          key={currentPageNum}
+          key={isContinuous ? 'continuous' : currentPageNum}
           className={
-            turnDirection === 'forward'
+            !isContinuous && turnDirection === 'forward'
               ? 'page-turn-forward'
-              : turnDirection === 'back'
+              : !isContinuous && turnDirection === 'back'
               ? 'page-turn-back'
               : ''
           }
@@ -516,6 +762,7 @@ export function ReaderView({
                       return (
                         <span key={wIdx}>
                           <span
+                            data-page-number={currentPageNum}
                             data-sentence-index={activeSentence.index}
                             data-word-index={wIdx}
                             onClick={() => {
@@ -536,6 +783,78 @@ export function ReaderView({
                 </div>
               )}
             </div>
+          ) : isContinuous ? (
+            <div
+              className={`mx-auto max-w-[66ch] select-text ${
+                preferences.fontFamily === 'serif' ? 'font-serif' : 'font-sans'
+              }`}
+              style={{
+                fontSize: `${preferences.fontSize}px`,
+                lineHeight: preferences.lineHeight,
+              }}
+            >
+              {continuousRange.start > 1 && (
+                <div className="mb-8 flex justify-center font-sans">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setContinuousRange((prev) => ({
+                        ...prev,
+                        start: Math.max(1, prev.start - 25),
+                      }))
+                    }
+                    className="min-h-[40px] rounded-full border border-hairline bg-elevated px-4 text-xs font-medium text-ink hover:bg-subtle transition-colors cursor-pointer"
+                  >
+                    Load earlier pages (from p. {Math.max(1, continuousRange.start - 25)})
+                  </button>
+                </div>
+              )}
+
+              <div className="space-y-10">
+                {continuousPages.map((page, idx) => (
+                  <section
+                    key={page.pageNumber}
+                    data-continuous-page={page.pageNumber}
+                    className="scroll-mt-20"
+                  >
+                    {idx > 0 && (
+                      <div
+                        aria-hidden="true"
+                        className="mb-8 flex items-center gap-3 select-none font-sans text-[11px] font-medium text-ink-muted"
+                      >
+                        <div className="h-px flex-1 bg-hairline" />
+                        <span className="tabular-nums">Page {page.pageNumber}</span>
+                        <div className="h-px flex-1 bg-hairline" />
+                      </div>
+                    )}
+                    {renderReflowedPage(page)}
+                  </section>
+                ))}
+              </div>
+
+              {continuousRange.end < pages.length && (
+                <div className="mt-10 flex justify-center font-sans">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setContinuousRange((prev) => ({
+                        ...prev,
+                        end: Math.min(pages.length, prev.end + 25),
+                      }))
+                    }
+                    className="min-h-[42px] rounded-full bg-accent px-5 text-xs font-medium text-accent-ink hover:opacity-92 transition-opacity cursor-pointer"
+                  >
+                    Load more pages ({continuousRange.end + 1}–{Math.min(pages.length, continuousRange.end + 25)})
+                  </button>
+                </div>
+              )}
+
+              {continuousRange.end >= pages.length && (
+                <p className="mt-12 border-t border-hairline pt-6 text-center font-sans text-xs text-ink-muted tabular-nums">
+                  End of book · {pages.length} {pages.length === 1 ? 'page' : 'pages'}
+                </p>
+              )}
+            </div>
           ) : (
             <div
               className={`mx-auto max-w-[66ch] select-text ${
@@ -546,135 +865,7 @@ export function ReaderView({
                 lineHeight: preferences.lineHeight,
               }}
             >
-              {currentPage && currentPage.paragraphs.length > 0 ? (
-                <div className="space-y-6">
-                  {currentPage.paragraphs.map((paragraph) => {
-                    if (paragraph.isHeading) {
-                      const headingSentence = paragraph.sentences[0];
-                      const isActiveHeading =
-                        headingSentence &&
-                        headingSentence.index === player.activeSentenceIndex;
-
-                      return (
-                        <h2
-                          key={paragraph.index}
-                          className="pt-2 font-serif text-[1.4em] font-semibold leading-snug tracking-tight text-ink text-balance"
-                        >
-                          {headingSentence && (
-                            <span
-                              ref={isActiveHeading ? activeSentenceElRef : null}
-                              className={`transition-colors ${
-                                isActiveHeading
-                                  ? 'book-highlight-sentence'
-                                  : 'hover:bg-subtle/70 rounded'
-                              }`}
-                            >
-                              {headingSentence.words.map((word, wIdx) => {
-                                const isActiveWord =
-                                  isActiveHeading && wIdx === player.activeWordIndex;
-                                return (
-                                  <span key={wIdx}>
-                                    <span
-                                      data-sentence-index={headingSentence.index}
-                                      data-word-index={wIdx}
-                                      onClick={() => {
-                                        if (window.getSelection()?.toString().trim()) return;
-                                        player.playFrom(
-                                          currentPageNum,
-                                          headingSentence.index,
-                                          wIdx
-                                        );
-                                      }}
-                                      className={`cursor-pointer rounded-[3px] ${
-                                        isActiveWord
-                                          ? 'book-highlight-word'
-                                          : 'hover:bg-amber-300/30'
-                                      }`}
-                                    >
-                                      {word.text}
-                                    </span>
-                                    {wIdx < headingSentence.words.length - 1 ? ' ' : ''}
-                                  </span>
-                                );
-                              })}
-                            </span>
-                          )}
-                        </h2>
-                      );
-                    }
-
-                    return (
-                      <p key={paragraph.index} className="text-ink/95">
-                        {paragraph.sentences.map((sentence, sLocalIdx) => {
-                          const isActiveSentence =
-                            sentence.index === player.activeSentenceIndex;
-
-                          return (
-                            <span key={sentence.index}>
-                              <span
-                                ref={isActiveSentence ? activeSentenceElRef : null}
-                                className={`rounded-[4px] transition-colors ${
-                                  isActiveSentence
-                                    ? 'book-highlight-sentence'
-                                    : 'hover:bg-subtle/60'
-                                }`}
-                              >
-                                {sentence.words.map((word, wIdx) => {
-                                  const isActiveWord =
-                                    isActiveSentence && wIdx === player.activeWordIndex;
-                                  return (
-                                    <span key={wIdx}>
-                                      <span
-                                        data-sentence-index={sentence.index}
-                                        data-word-index={wIdx}
-                                        onClick={() => {
-                                          if (window.getSelection()?.toString().trim()) return;
-                                          player.playFrom(
-                                            currentPageNum,
-                                            sentence.index,
-                                            wIdx
-                                          );
-                                        }}
-                                        className={`cursor-pointer rounded-[3px] ${
-                                          isActiveWord
-                                            ? 'book-highlight-word'
-                                            : 'hover:bg-amber-300/30'
-                                        }`}
-                                      >
-                                        {word.text}
-                                      </span>
-                                      {wIdx < sentence.words.length - 1 ? ' ' : ''}
-                                    </span>
-                                  );
-                                })}
-                              </span>
-                              {sLocalIdx < paragraph.sentences.length - 1 ? ' ' : ''}
-                            </span>
-                          );
-                        })}
-                      </p>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="rounded-2xl border border-hairline bg-elevated p-8 text-center font-sans">
-                  <p className="text-base font-medium text-ink">
-                    No selectable text on this page
-                  </p>
-                  <p className="mt-1.5 text-sm text-ink-secondary">
-                    This page appears to be an image or blank sheet.
-                  </p>
-                  {pdfBuffer && (
-                    <button
-                      type="button"
-                      onClick={() => onUpdatePreferences({ viewMode: 'original' })}
-                      className="mt-5 inline-flex min-h-[42px] items-center rounded-full bg-accent px-5 text-sm font-medium text-accent-ink cursor-pointer"
-                    >
-                      View Original Page
-                    </button>
-                  )}
-                </div>
-              )}
+              {currentPage && renderReflowedPage(currentPage)}
 
               {/* Subtle Bottom Page Navigation */}
               <div className="mt-12 flex items-center justify-between border-t border-hairline pt-6 font-sans text-xs text-ink-muted">
@@ -714,7 +905,8 @@ export function ReaderView({
               const target = selectionTarget;
               window.getSelection()?.removeAllRanges();
               setSelectionTarget(null);
-              player.playFrom(currentPageNum, target.sentenceIndex, target.wordIndex);
+              setCurrentPageNum(target.pageNumber);
+              player.playFrom(target.pageNumber, target.sentenceIndex, target.wordIndex);
             }}
             className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-accent px-5 text-sm font-medium text-accent-ink shadow-xl active:scale-[0.97] transition-transform whitespace-nowrap cursor-pointer"
           >
@@ -728,7 +920,7 @@ export function ReaderView({
       {!selectionTarget &&
         userScrolledAway &&
         player.isPlaying &&
-        preferences.viewMode === 'reading' && (
+        isTextMode && (
           <div className="fixed bottom-[86px] left-1/2 z-30 -translate-x-1/2 pb-safe">
             <button
               type="button"
