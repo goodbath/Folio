@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,102 +11,155 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Audio TTS requires v1beta (@google/genai 3.0+ defaults to v1).
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+const ALLOWED_NEURAL_VOICES: ReadonlySet<string> = new Set([
+  'en-AU-WilliamMultilingualNeural',
+  'en-AU-NatashaNeural',
+  'en-US-AndrewMultilingualNeural',
+  'en-US-AvaMultilingualNeural',
+  'en-US-BrianMultilingualNeural',
+  'en-US-EmmaMultilingualNeural',
+  'en-GB-OliverNeural',
+  'en-GB-HollieNeural',
+]);
 
-const ALLOWED_VOICES: Readonly<Record<string, string>> = {
-  Kore: 'Warm, expressive audiobook narrator with clear natural phrasing',
-  Charon: 'Deep, calm, measured baritone narrator ideal for nonfiction and classics',
-  Zephyr: 'Bright, airy, gentle contemporary reader with smooth pacing',
-  Fenrir: 'Rich, resonant, dramatic classic storyteller voice',
-  Puck: 'Lively, engaging, articulate conversational narrator',
-};
+function escapeXml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+interface RawMetadataChunk {
+  Metadata?: Array<{
+    Type?: string;
+    Data?: {
+      Offset?: number;
+      Duration?: number;
+      text?: {
+        Text?: string;
+      };
+    };
+  }>;
+}
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
-app.post('/api/tts', async (req, res) => {
+app.post('/api/neural-tts', async (req, res) => {
+  const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+  const requestedVoice =
+    typeof req.body?.voice === 'string'
+      ? req.body.voice
+      : 'en-AU-WilliamMultilingualNeural';
+  const text = rawText.replace(/\s+/g, ' ').trim();
+
+  if (!text) {
+    res.status(400).json({ error: 'Text is required for narration.' });
+    return;
+  }
+  if (text.length > 2200) {
+    res.status(400).json({ error: 'Text chunk exceeds maximum length.' });
+    return;
+  }
+
+  const voice = ALLOWED_NEURAL_VOICES.has(requestedVoice)
+    ? requestedVoice
+    : 'en-AU-WilliamMultilingualNeural';
+
+  const tts = new MsEdgeTTS({
+    connectionTimeoutMs: 8000,
+    synthesisTimeoutMs: 12000,
+  });
+
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: 'Natural narration voices are unavailable because no API key is configured. Switch to a Device voice to listen offline.',
+    await tts.setMetadata(
+      voice,
+      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
+      { wordBoundaryEnabled: true }
+    );
+
+    const { audioStream, metadataStream } = tts.toStream(escapeXml(text));
+    const audioChunks: Buffer[] = [];
+    const wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }> = [];
+
+    if (metadataStream) {
+      metadataStream.on('data', (chunk: Buffer) => {
+        try {
+          const parsed = JSON.parse(chunk.toString('utf8')) as RawMetadataChunk;
+          for (const item of parsed.Metadata ?? []) {
+            if (item.Type !== 'WordBoundary') continue;
+            const offset = item.Data?.Offset;
+            const duration = item.Data?.Duration ?? 0;
+            const wordText = item.Data?.text?.Text;
+            if (typeof offset === 'number' && typeof wordText === 'string' && wordText) {
+              wordBoundaries.push({
+                offsetMs: Math.round(offset / 10_000),
+                durationMs: Math.round(duration / 10_000),
+                text: wordText,
+              });
+            }
+          }
+        } catch {
+          // Ignore malformed partial metadata packets
+        }
       });
-      return;
+      metadataStream.on('error', () => {
+        // Non-fatal: client falls back smoothly to proportional word sync
+      });
     }
 
-    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
-    const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice : 'Kore';
-    const text = rawText.replace(/\s+/g, ' ').trim();
-
-    if (!text) {
-      res.status(400).json({ error: 'Text is required for narration.' });
-      return;
-    }
-    if (text.length > 2200) {
-      res.status(400).json({ error: 'Text chunk exceeds maximum length.' });
-      return;
-    }
-
-    const voice = Object.prototype.hasOwnProperty.call(ALLOWED_VOICES, requestedVoice)
-      ? requestedVoice
-      : 'Kore';
-    const style = ALLOWED_VOICES[voice];
-
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style,
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: 'en-US',
-            voice,
-          },
-        ],
-      },
-      store: false,
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const fail = (err: Error) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
+      audioStream.on('data', (chunk: Buffer) => {
+        audioChunks.push(chunk);
+      });
+      audioStream.on('end', done);
+      audioStream.on('close', done);
+      audioStream.on('error', fail);
     });
 
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      res.status(502).json({ error: 'No audio returned from narrator service.' });
+    const audioBuffer = Buffer.concat(audioChunks);
+    if (audioBuffer.length === 0) {
+      res.status(502).json({ error: 'No audio returned from the neural voice service.' });
       return;
     }
 
-    const wavBuffer = Buffer.from(audio.data, 'base64');
-    res.setHeader('Content-Type', audio.mime_type || 'audio/wav');
-    res.setHeader('Content-Length', String(wavBuffer.length));
+    wordBoundaries.sort((a, b) => a.offsetMs - b.offsetMs);
+
+    res.setHeader('Content-Type', 'application/json');
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).send(wavBuffer);
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Unable to generate narration audio.';
-    const status = message.includes('429') || message.toLowerCase().includes('quota') ? 429 : 502;
-    console.error('[TTS]', message);
-    res.status(status).json({
-      error:
-        status === 429
-          ? 'Narration quota reached. Try again shortly or switch to a Device voice.'
-          : 'Could not synthesize audio for this voice. You can retry or switch to a Device voice.',
+    res.status(200).json({
+      audioBase64: audioBuffer.toString('base64'),
+      mimeType: 'audio/mpeg',
+      wordBoundaries,
     });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unable to generate neural audio.';
+    console.error('[NeuralTTS]', message);
+    res.status(502).json({
+      error:
+        'Could not reach the free neural voice service right now. Try again or switch to another voice.',
+    });
+  } finally {
+    try {
+      tts.close();
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 });
 

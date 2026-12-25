@@ -2,7 +2,13 @@ export type ReaderTheme = 'original' | 'quiet' | 'paper' | 'night';
 
 export type ReaderViewMode = 'reading' | 'continuous' | 'original';
 
-export type VoiceSource = 'studio' | 'device';
+export type VoiceSource = 'neural';
+
+export interface WordBoundary {
+  offsetMs: number;
+  durationMs: number;
+  text: string;
+}
 
 export interface VoiceOption {
   id: string;
@@ -11,12 +17,8 @@ export interface VoiceOption {
   accent: string;
   description: string;
   source: VoiceSource;
-  /** Underlying voice name for server TTS or SpeechSynthesisVoice.name */
+  /** Neural voice ID sent to /api/neural-tts */
   voiceKey: string;
-  /** Unique browser voice URI (e.g. com.apple.voice.premium.en-AU.Lee) */
-  voiceURI?: string;
-  /** Detected quality tier for filtering */
-  qualityTier?: 'premium' | 'enhanced' | 'standard';
   lang: string;
   previewText: string;
 }

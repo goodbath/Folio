@@ -12,12 +12,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type {
-  BookPage,
-  BookRecord,
-  ReaderPreferences,
-  VoiceOption,
-} from '../types/book';
+import type { BookPage, BookRecord, ReaderPreferences } from '../types/book';
 import { useAudiobookPlayer } from '../hooks/useAudiobookPlayer';
 import { resolveVoice } from '../data/voices';
 import { PdfPageCanvas } from './PdfPageCanvas';
@@ -32,11 +27,9 @@ interface ReaderViewProps {
   pages: BookPage[];
   pdfBuffer: ArrayBuffer | null;
   preferences: ReaderPreferences;
-  deviceVoices: VoiceOption[];
   autoPlayOnOpen: boolean;
   onBack: () => void;
   onUpdatePreferences: (patch: Partial<ReaderPreferences>) => void;
-  onRefreshDeviceVoices: () => void;
   onSaveProgress: (
     pageNumber: number,
     sentenceIndex: number,
@@ -50,11 +43,9 @@ export function ReaderView({
   pages,
   pdfBuffer,
   preferences,
-  deviceVoices,
   autoPlayOnOpen,
   onBack,
   onUpdatePreferences,
-  onRefreshDeviceVoices,
   onSaveProgress,
 }: ReaderViewProps) {
   const [currentPageNum, setCurrentPageNum] = useState(() =>
@@ -92,8 +83,8 @@ export function ReaderView({
   const isTextMode = preferences.viewMode === 'reading' || isContinuous;
 
   const selectedVoice = useMemo(
-    () => resolveVoice(preferences.voiceId, deviceVoices),
-    [preferences.voiceId, deviceVoices]
+    () => resolveVoice(preferences.voiceId),
+    [preferences.voiceId]
   );
 
   const currentPage = useMemo(
@@ -457,17 +448,6 @@ export function ReaderView({
         )
       : 0;
 
-  const handleUseDeviceVoiceFallback = () => {
-    if (deviceVoices.length > 0) {
-      const nextVoice = deviceVoices[0];
-      onUpdatePreferences({ voiceId: nextVoice.id });
-      player.clearError();
-      window.setTimeout(() => {
-        player.playFrom(currentPageNum, player.activeSentenceIndex);
-      }, 60);
-    }
-  };
-
   const displayPageNum = isContinuous && !player.isPlaying ? visibleContinuousPage : currentPageNum;
 
   const renderReflowedPage = (page: BookPage) => {
@@ -700,20 +680,21 @@ export function ReaderView({
           </button>
         )}
 
-        {/* Audio error banner (honest fallback, never silently faked) */}
+        {/* Audio error banner */}
         {player.audioError && (
           <div className="mx-auto mb-6 flex max-w-[66ch] flex-col gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-ink sm:flex-row sm:items-center sm:justify-between">
             <p className="leading-snug">{player.audioError}</p>
             <div className="flex items-center gap-2 shrink-0">
-              {selectedVoice.source === 'studio' && deviceVoices.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleUseDeviceVoiceFallback}
-                  className="rounded-full bg-ink px-3.5 py-1.5 text-xs font-medium text-canvas whitespace-nowrap cursor-pointer"
-                >
-                  Use Device Voice
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  player.clearError();
+                  player.playFrom(currentPageNum, player.activeSentenceIndex);
+                }}
+                className="rounded-full bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-ink whitespace-nowrap cursor-pointer"
+              >
+                Retry
+              </button>
               <button
                 type="button"
                 onClick={player.clearError}
@@ -1023,7 +1004,6 @@ export function ReaderView({
       <VoiceSheet
         isOpen={isVoiceOpen}
         selectedVoiceId={selectedVoice.id}
-        deviceVoices={deviceVoices}
         previewingVoiceId={player.previewingVoiceId}
         playbackRate={preferences.playbackRate}
         autoAdvancePage={preferences.autoAdvancePage}
@@ -1038,7 +1018,6 @@ export function ReaderView({
           onUpdatePreferences({ voiceId: voice.id });
         }}
         onPreviewVoice={player.previewVoice}
-        onRefreshDeviceVoices={onRefreshDeviceVoices}
         onChangeRate={(rate) => onUpdatePreferences({ playbackRate: rate })}
         onToggleAutoAdvance={() =>
           onUpdatePreferences({ autoAdvancePage: !preferences.autoAdvancePage })

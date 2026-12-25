@@ -19,8 +19,8 @@ export default defineConfig(() => {
           short_name: 'Folio',
           description:
             'Import PDF books from your phone, listen with natural voices, follow along with live text highlighting, and turn pages automatically.',
-          theme_color: '#fafaf9',
-          background_color: '#fafaf9',
+          theme_color: '#141416',
+          background_color: '#141416',
           display: 'standalone',
           start_url: '/',
           scope: '/',

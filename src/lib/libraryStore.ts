@@ -14,11 +14,11 @@ const BLOB_STORE = 'pdf_blobs';
 const PREFS_KEY = 'folio.preferences.v1';
 
 export const DEFAULT_PREFERENCES: ReaderPreferences = {
-  theme: 'original',
+  theme: 'night',
   fontSize: 19,
   lineHeight: 1.72,
   fontFamily: 'serif',
-  viewMode: 'reading',
+  viewMode: 'continuous',
   voiceId: DEFAULT_VOICE_ID,
   playbackRate: 1.0,
   autoAdvancePage: true,

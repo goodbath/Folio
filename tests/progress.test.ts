@@ -25,7 +25,7 @@ import {
   findWordIndexAtChar,
   findWordIndexAtProgress,
 } from '../src/lib/textParser.ts';
-import { mapBrowserVoices } from '../src/data/voices.ts';
+import { DEFAULT_VOICE_ID, NEURAL_VOICES, resolveVoice } from '../src/data/voices.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -276,39 +276,13 @@ describe('Sentence & word highlight synchronization', () => {
   });
 });
 
-describe('Device voice discovery', () => {
-  it('surfaces Premium voices like Lee first even when compact duplicates or >10 voices exist', () => {
-    const fakeVoices = [
-      ...Array.from({ length: 12 }, (_, idx) => ({
-        name: `Voice ${idx}`,
-        voiceURI: `com.apple.voice.compact.en-US.Voice${idx}`,
-        lang: 'en-US',
-        localService: true,
-        default: idx === 0,
-      })),
-      {
-        name: 'Lee',
-        voiceURI: 'com.apple.voice.compact.en-AU.Lee',
-        lang: 'en-AU',
-        localService: true,
-        default: false,
-      },
-      {
-        name: 'Lee',
-        voiceURI: 'com.apple.voice.premium.en-AU.Lee',
-        lang: 'en-AU',
-        localService: true,
-        default: false,
-      },
-    ] as SpeechSynthesisVoice[];
-
-    const mapped = mapBrowserVoices(fakeVoices);
-    assert.ok(mapped.length > 10);
-    assert.equal(mapped[0].name, 'Lee (Premium)');
-    assert.equal(mapped[0].voiceURI, 'com.apple.voice.premium.en-AU.Lee');
-    assert.equal(
-      mapped.filter((v) => v.name.toLowerCase().includes('lee')).length,
-      1
-    );
+describe('Neural voice catalog', () => {
+  it('defaults to William (Australian) and falls back cleanly for legacy voice IDs', () => {
+    assert.equal(NEURAL_VOICES.length, 8);
+    assert.equal(DEFAULT_VOICE_ID, 'neural:en-AU-WilliamMultilingualNeural');
+    assert.equal(resolveVoice(DEFAULT_VOICE_ID).name, 'William');
+    assert.equal(resolveVoice('studio:Kore').name, 'William');
+    assert.equal(resolveVoice('device:com.apple.voice.compact.en-AU.Lee').name, 'William');
+    assert.equal(resolveVoice('neural:en-GB-OliverNeural').name, 'Oliver');
   });
 });

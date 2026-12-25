@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { BookPage, BookRecord, ReaderPreferences, VoiceOption } from './types/book';
+import type { BookPage, BookRecord, ReaderPreferences } from './types/book';
 import { STARTER_BOOKS } from './data/starterBooks';
-import { mapBrowserVoices } from './data/voices';
 import { parsePdfFile } from './lib/pdfEngine';
 import {
   applyStarterProgress,
@@ -30,7 +29,6 @@ export default function App() {
   const [preferences, setPreferences] = useState<ReaderPreferences>(() =>
     loadPreferences()
   );
-  const [deviceVoices, setDeviceVoices] = useState<VoiceOption[]>([]);
 
   const [activeBook, setActiveBook] = useState<BookRecord | null>(null);
   const [activePages, setActivePages] = useState<BookPage[]>([]);
@@ -122,26 +120,6 @@ export default function App() {
       active = false;
     };
   }, [handleOpenBook]);
-
-  const refreshDeviceVoices = useCallback(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const raw = window.speechSynthesis.getVoices();
-    setDeviceVoices(mapBrowserVoices(raw));
-  }, []);
-
-  // Load native device voices (iOS Safari / macOS / Chrome load them asynchronously)
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    refreshDeviceVoices();
-    const timer1 = window.setTimeout(refreshDeviceVoices, 300);
-    const timer2 = window.setTimeout(refreshDeviceVoices, 1200);
-    window.speechSynthesis.addEventListener('voiceschanged', refreshDeviceVoices);
-    return () => {
-      window.clearTimeout(timer1);
-      window.clearTimeout(timer2);
-      window.speechSynthesis.removeEventListener('voiceschanged', refreshDeviceVoices);
-    };
-  }, [refreshDeviceVoices]);
 
   const handleUpdatePreferences = useCallback((patch: Partial<ReaderPreferences>) => {
     setPreferences((prev) => ({ ...prev, ...patch }));
@@ -282,7 +260,6 @@ export default function App() {
         pages={activePages}
         pdfBuffer={activePdfBuffer}
         preferences={preferences}
-        deviceVoices={deviceVoices}
         autoPlayOnOpen={autoPlayOnOpen}
         onBack={() => {
           setActiveBookId(null);
@@ -292,7 +269,6 @@ export default function App() {
           setAutoPlayOnOpen(false);
         }}
         onUpdatePreferences={handleUpdatePreferences}
-        onRefreshDeviceVoices={refreshDeviceVoices}
         onSaveProgress={handleSaveProgress}
       />
     );

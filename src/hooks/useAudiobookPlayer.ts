@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { BookPage, SleepTimerOption, VoiceOption } from '../types/book';
-import { findWordIndexAtChar, findWordIndexAtProgress } from '../lib/textParser';
+import type { BookPage, SleepTimerOption, VoiceOption, WordBoundary, WordToken } from '../types/book';
+import { findWordIndexAtProgress } from '../lib/textParser';
 
 interface UseAudiobookPlayerArgs {
   pages: BookPage[];
@@ -33,8 +33,55 @@ export interface AudiobookPlayerState {
   clearError: () => void;
 }
 
+interface CachedAudioClip {
+  url: string;
+  wordBoundaries: WordBoundary[];
+}
+
 function makeCacheKey(voiceKey: string, text: string): string {
   return `${voiceKey}::${text}`;
+}
+
+function normalizeToken(value: string): string {
+  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function alignWordBoundaries(
+  spokenWords: WordToken[],
+  boundaries: WordBoundary[]
+): Array<{ offsetMs: number; wordIndex: number }> {
+  if (boundaries.length === 0 || spokenWords.length === 0) return [];
+  const aligned: Array<{ offsetMs: number; wordIndex: number }> = [];
+  let cursor = 0;
+
+  for (const b of boundaries) {
+    const target = normalizeToken(b.text);
+    if (!target) continue;
+    const limit = Math.min(spokenWords.length, cursor + 4);
+    for (let i = cursor; i < limit; i++) {
+      const candidate = normalizeToken(spokenWords[i].text);
+      if (
+        candidate &&
+        (candidate === target ||
+          (target.length >= 2 && candidate.startsWith(target)) ||
+          (candidate.length >= 2 && target.startsWith(candidate)))
+      ) {
+        aligned.push({ offsetMs: b.offsetMs, wordIndex: i });
+        cursor = i;
+        break;
+      }
+    }
+  }
+  return aligned;
+}
+
+function base64ToBlobUrl(base64: string, mimeType: string): string {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
 }
 
 export function useAudiobookPlayer({
@@ -55,7 +102,6 @@ export function useAudiobookPlayer({
   const [sleepTimer, setSleepTimerState] = useState<SleepTimerOption>('off');
   const [sleepRemainingSeconds, setSleepRemainingSeconds] = useState<number | null>(null);
 
-  // Latest-value refs so async callbacks never read stale closures
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
   const pageNumRef = useRef(currentPageNumber);
@@ -77,21 +123,16 @@ export function useAudiobookPlayer({
   const runIdRef = useRef(0);
   const sentenceIdxRef = useRef(0);
   const rafRef = useRef<number | null>(null);
-  const deviceTimerRef = useRef<number | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const audioCacheRef = useRef<Map<string, string>>(new Map());
-  const inflightRef = useRef<Map<string, Promise<string>>>(new Map());
+  const audioCacheRef = useRef<Map<string, CachedAudioClip>>(new Map());
+  const inflightRef = useRef<Map<string, Promise<CachedAudioClip>>>(new Map());
 
   const cancelVisualTimers = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
-    }
-    if (deviceTimerRef.current !== null) {
-      window.clearInterval(deviceTimerRef.current);
-      deviceTimerRef.current = null;
     }
   }, []);
 
@@ -107,9 +148,6 @@ export function useAudiobookPlayer({
       audioElRef.current.pause();
       audioElRef.current.removeAttribute('src');
     }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
   }, [cancelVisualTimers]);
 
   const stopPreview = useCallback(() => {
@@ -118,9 +156,6 @@ export function useAudiobookPlayer({
       previewAudioRef.current.onended = null;
       previewAudioRef.current.onerror = null;
       previewAudioRef.current = null;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
     }
     setPreviewingVoiceId(null);
   }, []);
@@ -135,8 +170,12 @@ export function useAudiobookPlayer({
     return audioElRef.current;
   }, []);
 
-  const fetchStudioAudioUrl = useCallback(
-    async (voiceKey: string, text: string, signal?: AbortSignal): Promise<string> => {
+  const fetchNeuralAudioClip = useCallback(
+    async (
+      voiceKey: string,
+      text: string,
+      signal?: AbortSignal
+    ): Promise<CachedAudioClip> => {
       const key = makeCacheKey(voiceKey, text);
       const cached = audioCacheRef.current.get(key);
       if (cached) return cached;
@@ -144,8 +183,8 @@ export function useAudiobookPlayer({
       const inflight = inflightRef.current.get(key);
       if (inflight) return inflight;
 
-      const promise = (async () => {
-        const response = await fetch('/api/tts', {
+      const promise = (async (): Promise<CachedAudioClip> => {
+        const response = await fetch('/api/neural-tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ voice: voiceKey, text }),
@@ -163,20 +202,27 @@ export function useAudiobookPlayer({
           throw new Error(errMsg);
         }
 
-        const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
+        const payload = (await response.json()) as {
+          audioBase64: string;
+          mimeType?: string;
+          wordBoundaries?: WordBoundary[];
+        };
+        const clip: CachedAudioClip = {
+          url: base64ToBlobUrl(payload.audioBase64, payload.mimeType || 'audio/mpeg'),
+          wordBoundaries: payload.wordBoundaries ?? [],
+        };
 
         // Keep cache bounded to ~45 clips to stay light on mobile memory
         if (audioCacheRef.current.size >= 45) {
           const oldestKey = audioCacheRef.current.keys().next().value;
           if (oldestKey) {
-            const oldUrl = audioCacheRef.current.get(oldestKey);
-            if (oldUrl) URL.revokeObjectURL(oldUrl);
+            const oldClip = audioCacheRef.current.get(oldestKey);
+            if (oldClip) URL.revokeObjectURL(oldClip.url);
             audioCacheRef.current.delete(oldestKey);
           }
         }
-        audioCacheRef.current.set(key, url);
-        return url;
+        audioCacheRef.current.set(key, clip);
+        return clip;
       })();
 
       inflightRef.current.set(key, promise);
@@ -191,7 +237,6 @@ export function useAudiobookPlayer({
 
   const prefetchUpcoming = useCallback(
     (pageNumber: number, sentenceIndex: number, voiceOption: VoiceOption) => {
-      if (voiceOption.source !== 'studio') return;
       const allPages = pagesRef.current;
       const targets: Array<{ text: string }> = [];
 
@@ -214,13 +259,13 @@ export function useAudiobookPlayer({
       for (const target of targets) {
         const key = makeCacheKey(voiceOption.voiceKey, target.text);
         if (!audioCacheRef.current.has(key) && !inflightRef.current.has(key)) {
-          fetchStudioAudioUrl(voiceOption.voiceKey, target.text).catch(() => {
+          fetchNeuralAudioClip(voiceOption.voiceKey, target.text).catch(() => {
             // Prefetch errors are retried cleanly when actually playing that sentence
           });
         }
       }
     },
-    [fetchStudioAudioUrl]
+    [fetchNeuralAudioClip]
   );
 
   const speakSentenceRef = useRef<((pageNumber: number, sentenceIndex: number) => void) | null>(
@@ -245,7 +290,6 @@ export function useAudiobookPlayer({
         return;
       }
 
-      // End of current page reached
       if (sleepTimerRef.current === 'page') {
         isPlayingRef.current = false;
         setIsPlaying(false);
@@ -262,14 +306,12 @@ export function useAudiobookPlayer({
         return;
       }
 
-      // Find the next page that has readable text (gracefully skips image-only pages)
       let candidatePage = pageNumber + 1;
       while (candidatePage <= allPages.length) {
         const nextPg = allPages.find((pg) => pg.pageNumber === candidatePage);
         if (nextPg && nextPg.sentences.length > 0) {
           onChangePageRef.current(candidatePage, 'forward');
           onPositionChangeRef.current(candidatePage, 0);
-          // Slight natural breath pause between pages
           window.setTimeout(() => {
             if (runIdRef.current === currentRun && isPlayingRef.current) {
               speakSentenceRef.current?.(candidatePage, 0);
@@ -280,7 +322,6 @@ export function useAudiobookPlayer({
         candidatePage += 1;
       }
 
-      // Finished entire book
       isPlayingRef.current = false;
       setIsPlaying(false);
       setActiveWordIndex(-1);
@@ -296,7 +337,6 @@ export function useAudiobookPlayer({
 
       const page = pagesRef.current.find((pg) => pg.pageNumber === pageNumber);
       if (!page || page.sentences.length === 0) {
-        // Jump forward to next readable page if current is empty
         const nextWithText = pagesRef.current.find(
           (pg) => pg.pageNumber > pageNumber && pg.sentences.length > 0
         );
@@ -335,81 +375,13 @@ export function useAudiobookPlayer({
       onPositionChangeRef.current(pageNumber, clampedIndex);
 
       const currentVoice = voiceRef.current;
-
-      if (currentVoice.source === 'device') {
-        setIsLoadingAudio(false);
-        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-          isPlayingRef.current = false;
-          setIsPlaying(false);
-          setAudioError('Device speech is not supported in this browser.');
-          return;
-        }
-
-        const utterance = new SpeechSynthesisUtterance(spokenText);
-        const systemVoices = window.speechSynthesis.getVoices();
-        const match =
-          (currentVoice.voiceURI
-            ? systemVoices.find((v) => v.voiceURI === currentVoice.voiceURI)
-            : undefined) ??
-          systemVoices.find((v) => v.name === currentVoice.voiceKey);
-        if (match) utterance.voice = match;
-        utterance.lang = currentVoice.lang || 'en-US';
-        utterance.rate = rateRef.current;
-        utterance.pitch = 1.0;
-
-        let receivedBoundary = false;
-        const startTime = performance.now();
-        // Estimated fallback duration in case iOS voice doesn't dispatch onboundary events
-        const estimatedMs = Math.max(
-          900,
-          (spokenWords.length / (2.55 * rateRef.current)) * 1000
-        );
-
-        deviceTimerRef.current = window.setInterval(() => {
-          if (runIdRef.current !== currentRun || !isPlayingRef.current || receivedBoundary) {
-            return;
-          }
-          const progress = Math.min(0.98, (performance.now() - startTime) / estimatedMs);
-          setActiveWordIndex(clampedWordIdx + findWordIndexAtProgress(spokenWords, progress));
-        }, 70);
-
-        utterance.onboundary = (event: SpeechSynthesisEvent) => {
-          if (runIdRef.current !== currentRun) return;
-          if (event.name === 'word' || typeof event.charIndex === 'number') {
-            receivedBoundary = true;
-            const relIdx = findWordIndexAtChar(spokenWords, event.charIndex);
-            if (relIdx >= 0) setActiveWordIndex(clampedWordIdx + relIdx);
-          }
-        };
-
-        utterance.onend = () => {
-          if (runIdRef.current !== currentRun) return;
-          cancelVisualTimers();
-          advanceAfterSentence(currentRun, pageNumber, clampedIndex);
-        };
-
-        utterance.onerror = (event) => {
-          if (runIdRef.current !== currentRun) return;
-          cancelVisualTimers();
-          if (event.error === 'canceled' || event.error === 'interrupted') return;
-          isPlayingRef.current = false;
-          setIsPlaying(false);
-          setAudioError('Playback was interrupted on this device voice. Tap Play to resume.');
-        };
-
-        window.speechSynthesis.speak(utterance);
-        return;
-      }
-
-      // Natural voice (server-side WAV synthesis with prefetching & smooth word sync)
       const controller = new AbortController();
       abortRef.current = controller;
       const cacheKey = makeCacheKey(currentVoice.voiceKey, spokenText);
-      const isCached = audioCacheRef.current.has(cacheKey);
-      setIsLoadingAudio(!isCached);
+      setIsLoadingAudio(!audioCacheRef.current.has(cacheKey));
 
       try {
-        const audioUrl = await fetchStudioAudioUrl(
+        const clip = await fetchNeuralAudioClip(
           currentVoice.voiceKey,
           spokenText,
           controller.signal
@@ -423,13 +395,29 @@ export function useAudiobookPlayer({
         prefetchUpcoming(pageNumber, clampedIndex, currentVoice);
 
         const audio = getOrCreateAudioElement();
-        audio.src = audioUrl;
+        audio.src = clip.url;
         audio.playbackRate = rateRef.current;
         audio.preservesPitch = true;
 
+        const alignedBoundaries =
+          clip.wordBoundaries.length > 0
+            ? alignWordBoundaries(spokenWords, clip.wordBoundaries)
+            : [];
+
         const tickHighlight = () => {
           if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
-          if (audio.duration > 0 && Number.isFinite(audio.duration)) {
+          if (alignedBoundaries.length > 0) {
+            const nowMs = audio.currentTime * 1000 + 35;
+            let matchedWord = alignedBoundaries[0].wordIndex;
+            for (let i = 0; i < alignedBoundaries.length; i++) {
+              if (alignedBoundaries[i].offsetMs <= nowMs) {
+                matchedWord = alignedBoundaries[i].wordIndex;
+              } else {
+                break;
+              }
+            }
+            setActiveWordIndex(clampedWordIdx + matchedWord);
+          } else if (audio.duration > 0 && Number.isFinite(audio.duration)) {
             const progress = Math.min(0.999, audio.currentTime / audio.duration);
             setActiveWordIndex(clampedWordIdx + findWordIndexAtProgress(spokenWords, progress));
           }
@@ -447,7 +435,7 @@ export function useAudiobookPlayer({
           cancelVisualTimers();
           isPlayingRef.current = false;
           setIsPlaying(false);
-          setAudioError('Could not play this audio clip. Retry or switch to a Device voice.');
+          setAudioError('Could not play this audio clip. Tap Play to try again.');
         };
 
         await audio.play();
@@ -465,14 +453,14 @@ export function useAudiobookPlayer({
         setAudioError(
           err instanceof Error
             ? err.message
-            : 'Unable to play natural narration. Try switching to a Device voice.'
+            : 'Unable to play narration right now. Tap Play to try again.'
         );
       }
     },
     [
       advanceAfterSentence,
       cancelVisualTimers,
-      fetchStudioAudioUrl,
+      fetchNeuralAudioClip,
       getOrCreateAudioElement,
       prefetchUpcoming,
       stopAllAudio,
@@ -577,29 +565,12 @@ export function useAudiobookPlayer({
       setPreviewingVoiceId(voiceToPreview.id);
       setAudioError(null);
 
-      if (voiceToPreview.source === 'device') {
-        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-          setPreviewingVoiceId(null);
-          return;
-        }
-        const utterance = new SpeechSynthesisUtterance(voiceToPreview.previewText);
-        const systemVoices = window.speechSynthesis.getVoices();
-        const match =
-          (voiceToPreview.voiceURI
-            ? systemVoices.find((v) => v.voiceURI === voiceToPreview.voiceURI)
-            : undefined) ??
-          systemVoices.find((v) => v.name === voiceToPreview.voiceKey);
-        if (match) utterance.voice = match;
-        utterance.rate = rateRef.current;
-        utterance.onend = () => setPreviewingVoiceId(null);
-        utterance.onerror = () => setPreviewingVoiceId(null);
-        window.speechSynthesis.speak(utterance);
-        return;
-      }
-
       try {
-        const url = await fetchStudioAudioUrl(voiceToPreview.voiceKey, voiceToPreview.previewText);
-        const audio = new Audio(url);
+        const clip = await fetchNeuralAudioClip(
+          voiceToPreview.voiceKey,
+          voiceToPreview.previewText
+        );
+        const audio = new Audio(clip.url);
         audio.playbackRate = rateRef.current;
         audio.preservesPitch = true;
         previewAudioRef.current = audio;
@@ -617,17 +588,15 @@ export function useAudiobookPlayer({
         setAudioError(err instanceof Error ? err.message : 'Unable to preview voice.');
       }
     },
-    [fetchStudioAudioUrl, pause, previewingVoiceId, stopPreview]
+    [fetchNeuralAudioClip, pause, previewingVoiceId, stopPreview]
   );
 
-  // Sync live playback speed immediately on active natural audio element
   useEffect(() => {
     if (audioElRef.current) {
       audioElRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
 
-  // If the user switches voice mid-playback, restart the active sentence with the new voice seamlessly
   const lastVoiceIdRef = useRef(voice.id);
   useEffect(() => {
     if (lastVoiceIdRef.current !== voice.id) {
@@ -638,7 +607,6 @@ export function useAudiobookPlayer({
     }
   }, [voice.id, speakSentence]);
 
-  // Sleep timer countdown
   const setSleepTimer = useCallback((option: SleepTimerOption) => {
     setSleepTimerState(option);
     if (option === '15' || option === '30' || option === '45') {
@@ -664,14 +632,13 @@ export function useAudiobookPlayer({
     return () => window.clearInterval(id);
   }, [isPlaying, sleepRemainingSeconds, pause]);
 
-  // Clean up on unmount
   useEffect(() => {
     return () => {
       runIdRef.current += 1;
       stopAllAudio();
       stopPreview();
-      for (const url of audioCacheRef.current.values()) {
-        URL.revokeObjectURL(url);
+      for (const clip of audioCacheRef.current.values()) {
+        URL.revokeObjectURL(clip.url);
       }
       audioCacheRef.current.clear();
     };
