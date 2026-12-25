@@ -1,0 +1,6 @@
+{
+  "name": "Folio",
+  "description": "Import PDF books from your phone, listen with natural voices, follow along with live text highlighting, and turn pages automatically.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

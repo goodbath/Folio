@@ -1,0 +1,42 @@
+{
+  "id": "test-sample-book",
+  "title": "Progress Persistence Test Book",
+  "author": "Folio Test Fixture",
+  "source": "starter",
+  "pageCount": 3,
+  "pages": [
+    {
+      "pageNumber": 1,
+      "title": "Chapter 1 · Opening Page",
+      "paragraphs": [
+        { "text": "Chapter 1 · Opening Page", "isHeading": true },
+        {
+          "text": "This fixture book verifies that Folio saves your exact reading position. Every page turn, sentence, and word index should survive edits and browser reloads."
+        }
+      ]
+    },
+    {
+      "pageNumber": 2,
+      "title": "Chapter 2 · Middle Checkpoint",
+      "paragraphs": [
+        { "text": "Chapter 2 · Middle Checkpoint", "isHeading": true },
+        {
+          "text": "When playback reaches the second page, the reader saves page two and updates the active sentence index immediately. Pausing here and reloading the app must resume on this exact line."
+        },
+        {
+          "text": "Even if a new PDF copy of the same document is imported later, its fingerprint restores the last saved checkpoint automatically."
+        }
+      ]
+    },
+    {
+      "pageNumber": 3,
+      "title": "Chapter 3 · Final Page",
+      "paragraphs": [
+        { "text": "Chapter 3 · Final Page", "isHeading": true },
+        {
+          "text": "Reaching the final sentence completes the book cleanly without jumping past the end or resetting saved progress."
+        }
+      ]
+    }
+  ]
+}

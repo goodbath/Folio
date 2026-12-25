@@ -1,0 +1,315 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { BookPage, BookRecord, ReaderPreferences, VoiceOption } from './types/book';
+import { STARTER_BOOKS } from './data/starterBooks';
+import { mapBrowserVoices } from './data/voices';
+import { parsePdfFile } from './lib/pdfEngine';
+import {
+  applyStarterProgress,
+  deleteImportedBook,
+  loadImportedBooks,
+  loadPdfData,
+  loadPreferences,
+  saveImportedBook,
+  savePreferences,
+  updateBookProgress,
+} from './lib/libraryStore';
+import {
+  buildPdfFingerprint,
+  findProgressByFingerprint,
+  getActiveBookId,
+  removeBookProgressEntry,
+  setActiveBookId,
+} from './lib/progressStore';
+import { LibraryView } from './components/LibraryView';
+import { ReaderView } from './components/ReaderView';
+
+export default function App() {
+  const [books, setBooks] = useState<BookRecord[]>(() =>
+    applyStarterProgress(STARTER_BOOKS)
+  );
+  const [preferences, setPreferences] = useState<ReaderPreferences>(() =>
+    loadPreferences()
+  );
+  const [deviceVoices, setDeviceVoices] = useState<VoiceOption[]>([]);
+
+  const [activeBook, setActiveBook] = useState<BookRecord | null>(null);
+  const [activePages, setActivePages] = useState<BookPage[]>([]);
+  const [activePdfBuffer, setActivePdfBuffer] = useState<ArrayBuffer | null>(null);
+  const [autoPlayOnOpen, setAutoPlayOnOpen] = useState(false);
+
+  const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<{
+    current: number;
+    total: number;
+    fileName: string;
+  } | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const didAttemptAutoResumeRef = useRef(false);
+
+  // Sync theme to document root (paired with @custom-variant dark in src/index.css)
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-theme', preferences.theme);
+    if (preferences.theme === 'night') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      const colors: Record<string, string> = {
+        original: '#fafaf9',
+        quiet: '#ebedf0',
+        paper: '#f5efe3',
+        night: '#141416',
+      };
+      metaTheme.setAttribute('content', colors[preferences.theme] ?? '#fafaf9');
+    }
+    savePreferences(preferences);
+  }, [preferences]);
+
+  const handleOpenBook = useCallback(async (book: BookRecord, autoPlay = false) => {
+    setImportError(null);
+    if (book.source === 'starter') {
+      setActivePages(book.pages ?? []);
+      setActivePdfBuffer(null);
+      setAutoPlayOnOpen(autoPlay);
+      setActiveBook(book);
+      setActiveBookId(book.id);
+      return;
+    }
+
+    const stored = await loadPdfData(book.id);
+    if (!stored) {
+      setActiveBookId(null);
+      setImportError(
+        `Could not reopen “${book.title}” from device storage. Please import the PDF again.`
+      );
+      return;
+    }
+    setActivePages(stored.pages);
+    setActivePdfBuffer(stored.buffer);
+    setAutoPlayOnOpen(autoPlay);
+    setActiveBook(book);
+    setActiveBookId(book.id);
+  }, []);
+
+  // Load saved PDFs from IndexedDB and automatically reopen the last active book on reload
+  useEffect(() => {
+    let active = true;
+    const savedActiveId = getActiveBookId();
+
+    loadImportedBooks().then((imported) => {
+      if (!active) return;
+      const merged =
+        imported.length > 0
+          ? [...imported, ...applyStarterProgress(STARTER_BOOKS)]
+          : applyStarterProgress(STARTER_BOOKS);
+      setBooks(merged);
+
+      if (!didAttemptAutoResumeRef.current && savedActiveId) {
+        didAttemptAutoResumeRef.current = true;
+        const match = merged.find((b) => b.id === savedActiveId);
+        if (match) {
+          handleOpenBook(match, false);
+        } else {
+          setActiveBookId(null);
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [handleOpenBook]);
+
+  const refreshDeviceVoices = useCallback(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const raw = window.speechSynthesis.getVoices();
+    setDeviceVoices(mapBrowserVoices(raw));
+  }, []);
+
+  // Load native device voices (iOS Safari / macOS / Chrome load them asynchronously)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    refreshDeviceVoices();
+    const timer1 = window.setTimeout(refreshDeviceVoices, 300);
+    const timer2 = window.setTimeout(refreshDeviceVoices, 1200);
+    window.speechSynthesis.addEventListener('voiceschanged', refreshDeviceVoices);
+    return () => {
+      window.clearTimeout(timer1);
+      window.clearTimeout(timer2);
+      window.speechSynthesis.removeEventListener('voiceschanged', refreshDeviceVoices);
+    };
+  }, [refreshDeviceVoices]);
+
+  const handleUpdatePreferences = useCallback((patch: Partial<ReaderPreferences>) => {
+    setPreferences((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleToggleThemeQuick = useCallback(() => {
+    setPreferences((prev) => ({
+      ...prev,
+      theme: prev.theme === 'night' ? 'original' : 'night',
+    }));
+  }, []);
+
+  const handleImportFile = useCallback(async (file: File) => {
+    const isPdf =
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      setImportError('Please select a PDF file (.pdf).');
+      return;
+    }
+
+    setIsImporting(true);
+    setImportError(null);
+    setImportProgress({ current: 1, total: 1, fileName: file.name });
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsed = await parsePdfFile(buffer, file.name, (current, total) => {
+        setImportProgress({ current, total, fileName: file.name });
+      });
+
+      if (parsed.pageCount === 0) {
+        throw new Error('This PDF contains no pages.');
+      }
+
+      // Restore previous checkpoint if the user re-imports the same PDF
+      const fingerprint = buildPdfFingerprint(parsed.title, parsed.pageCount, file.size);
+      const priorProgress = findProgressByFingerprint(fingerprint);
+
+      const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const now = Date.now();
+      const record: BookRecord = {
+        id,
+        title: parsed.title,
+        author: parsed.author,
+        source: 'pdf',
+        coverUrl: parsed.coverDataUrl || undefined,
+        pageCount: parsed.pageCount,
+        currentPage: priorProgress
+          ? Math.max(1, Math.min(parsed.pageCount, priorProgress.currentPage))
+          : 1,
+        currentSentenceIndex: priorProgress ? priorProgress.currentSentenceIndex : 0,
+        currentWordIndex: priorProgress ? priorProgress.currentWordIndex : -1,
+        lastScrollY: priorProgress ? priorProgress.scrollY : 0,
+        lastReadAt: now,
+        addedAt: now,
+        fileSizeBytes: file.size,
+      };
+
+      await saveImportedBook(record, buffer, parsed.pages);
+      await updateBookProgress(
+        record,
+        record.currentPage,
+        record.currentSentenceIndex,
+        record.currentWordIndex ?? -1,
+        record.lastScrollY ?? 0
+      );
+      setBooks((prev) => [record, ...prev]);
+
+      // Open the newly imported book immediately at its saved or starting position
+      setActivePages(parsed.pages);
+      setActivePdfBuffer(buffer);
+      setAutoPlayOnOpen(false);
+      setActiveBook(record);
+      setActiveBookId(record.id);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not read that PDF. Make sure it is not password-protected or corrupted.';
+      setImportError(msg);
+    } finally {
+      setIsImporting(false);
+      setImportProgress(null);
+    }
+  }, []);
+
+  const handleDeleteBook = useCallback(async (bookId: string) => {
+    try {
+      await deleteImportedBook(bookId);
+    } catch {
+      // Proceed removing from UI list
+    }
+    removeBookProgressEntry(bookId);
+    setBooks((prev) => prev.filter((b) => b.id !== bookId));
+  }, []);
+
+  const handleSaveProgress = useCallback(
+    (pageNumber: number, sentenceIndex: number, wordIndex = -1, scrollY = 0) => {
+      if (!activeBook) return;
+      const now = Date.now();
+      setBooks((prev) =>
+        prev.map((b) =>
+          b.id === activeBook.id
+            ? {
+                ...b,
+                currentPage: pageNumber,
+                currentSentenceIndex: sentenceIndex,
+                currentWordIndex: wordIndex,
+                lastScrollY: scrollY,
+                lastReadAt: now,
+              }
+            : b
+        )
+      );
+      setActiveBook((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentPage: pageNumber,
+              currentSentenceIndex: sentenceIndex,
+              currentWordIndex: wordIndex,
+              lastScrollY: scrollY,
+              lastReadAt: now,
+            }
+          : prev
+      );
+      updateBookProgress(activeBook, pageNumber, sentenceIndex, wordIndex, scrollY).catch(() => {
+        // Non-fatal: synchronous mirror already persisted progress
+      });
+    },
+    [activeBook]
+  );
+
+  if (activeBook && activePages.length > 0) {
+    return (
+      <ReaderView
+        book={activeBook}
+        pages={activePages}
+        pdfBuffer={activePdfBuffer}
+        preferences={preferences}
+        deviceVoices={deviceVoices}
+        autoPlayOnOpen={autoPlayOnOpen}
+        onBack={() => {
+          setActiveBookId(null);
+          setActiveBook(null);
+          setActivePages([]);
+          setActivePdfBuffer(null);
+          setAutoPlayOnOpen(false);
+        }}
+        onUpdatePreferences={handleUpdatePreferences}
+        onRefreshDeviceVoices={refreshDeviceVoices}
+        onSaveProgress={handleSaveProgress}
+      />
+    );
+  }
+
+  return (
+    <LibraryView
+      books={books}
+      activeTheme={preferences.theme}
+      isImporting={isImporting}
+      importProgress={importProgress}
+      importError={importError}
+      onImportFile={handleImportFile}
+      onOpenBook={handleOpenBook}
+      onDeleteBook={handleDeleteBook}
+      onToggleThemeQuick={handleToggleThemeQuick}
+      onClearImportError={() => setImportError(null)}
+    />
+  );
+}
