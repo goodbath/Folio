@@ -12,6 +12,7 @@ const META_STORE = 'books';
 const BLOB_STORE = 'pdf_blobs';
 
 const PREFS_KEY = 'folio.preferences.v1';
+const DISMISSED_STARTERS_KEY = 'folio.dismissed_starters.v1';
 
 export const DEFAULT_PREFERENCES: ReaderPreferences = {
   theme: 'night',
@@ -168,6 +169,42 @@ export async function updateBookProgress(
 
 export function applyStarterProgress(books: BookRecord[]): BookRecord[] {
   return applySavedProgressToBooks(books);
+}
+
+export function loadDismissedStarterIds(): string[] {
+  try {
+    const raw = localStorage.getItem(DISMISSED_STARTERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function dismissStarterBook(bookId: string): void {
+  try {
+    const current = new Set(loadDismissedStarterIds());
+    current.add(bookId);
+    localStorage.setItem(DISMISSED_STARTERS_KEY, JSON.stringify([...current]));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function restoreDismissedStarters(): void {
+  try {
+    localStorage.removeItem(DISMISSED_STARTERS_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function filterVisibleStarterBooks(books: BookRecord[]): BookRecord[] {
+  const dismissed = new Set(loadDismissedStarterIds());
+  return applySavedProgressToBooks(books.filter((b) => !dismissed.has(b.id)));
 }
 
 export async function deleteImportedBook(bookId: string): Promise<void> {

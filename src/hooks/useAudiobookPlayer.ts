@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BookPage, SleepTimerOption, VoiceOption, WordBoundary, WordToken } from '../types/book';
 import { findWordIndexAtProgress } from '../lib/textParser';
+import { getOfflineClip } from '../lib/offlineAudioStore';
 
 interface UseAudiobookPlayerArgs {
+  bookId: string;
   pages: BookPage[];
   currentPageNumber: number; // 1-based
   voice: VoiceOption;
@@ -30,6 +32,7 @@ export interface AudiobookPlayerState {
   previewVoice: (voiceToPreview: VoiceOption) => void;
   stopPreview: () => void;
   setSleepTimer: (option: SleepTimerOption) => void;
+  clearMemoryAudioCache: () => void;
   clearError: () => void;
 }
 
@@ -85,6 +88,7 @@ function base64ToBlobUrl(base64: string, mimeType: string): string {
 }
 
 export function useAudiobookPlayer({
+  bookId,
   pages,
   currentPageNumber,
   voice,
@@ -102,6 +106,8 @@ export function useAudiobookPlayer({
   const [sleepTimer, setSleepTimerState] = useState<SleepTimerOption>('off');
   const [sleepRemainingSeconds, setSleepRemainingSeconds] = useState<number | null>(null);
 
+  const bookIdRef = useRef(bookId);
+  bookIdRef.current = bookId;
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
   const pageNumRef = useRef(currentPageNumber);
@@ -170,11 +176,19 @@ export function useAudiobookPlayer({
     return audioElRef.current;
   }, []);
 
+  const clearMemoryAudioCache = useCallback(() => {
+    for (const clip of audioCacheRef.current.values()) {
+      URL.revokeObjectURL(clip.url);
+    }
+    audioCacheRef.current.clear();
+  }, []);
+
   const fetchNeuralAudioClip = useCallback(
     async (
       voiceKey: string,
       text: string,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      offlineLookup?: { pageNumber: number; sentenceIndex: number }
     ): Promise<CachedAudioClip> => {
       const key = makeCacheKey(voiceKey, text);
       const cached = audioCacheRef.current.get(key);
@@ -184,6 +198,33 @@ export function useAudiobookPlayer({
       if (inflight) return inflight;
 
       const promise = (async (): Promise<CachedAudioClip> => {
+        if (offlineLookup) {
+          const saved = await getOfflineClip(
+            bookIdRef.current,
+            offlineLookup.pageNumber,
+            voiceKey,
+            offlineLookup.sentenceIndex,
+            text
+          );
+          if (saved) {
+            const blobUrl = URL.createObjectURL(
+              new Blob([saved.audioBytes], { type: saved.mimeType || 'audio/mpeg' })
+            );
+            const clip: CachedAudioClip = {
+              url: blobUrl,
+              wordBoundaries: saved.wordBoundaries ?? [],
+            };
+            audioCacheRef.current.set(key, clip);
+            return clip;
+          }
+        }
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw new Error(
+            "You're offline. Open Pages to download this chapter while connected for offline listening."
+          );
+        }
+
         const response = await fetch('/api/neural-tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -238,7 +279,7 @@ export function useAudiobookPlayer({
   const prefetchUpcoming = useCallback(
     (pageNumber: number, sentenceIndex: number, voiceOption: VoiceOption) => {
       const allPages = pagesRef.current;
-      const targets: Array<{ text: string }> = [];
+      const targets: Array<{ pageNumber: number; sentenceIndex: number; text: string }> = [];
 
       let p = pageNumber;
       let s = sentenceIndex + 1;
@@ -247,7 +288,7 @@ export function useAudiobookPlayer({
         const page = allPages.find((pg) => pg.pageNumber === p);
         if (!page) break;
         if (s < page.sentences.length) {
-          targets.push({ text: page.sentences[s].text });
+          targets.push({ pageNumber: p, sentenceIndex: s, text: page.sentences[s].text });
           s += 1;
         } else {
           if (!autoAdvanceRef.current) break;
@@ -259,7 +300,10 @@ export function useAudiobookPlayer({
       for (const target of targets) {
         const key = makeCacheKey(voiceOption.voiceKey, target.text);
         if (!audioCacheRef.current.has(key) && !inflightRef.current.has(key)) {
-          fetchNeuralAudioClip(voiceOption.voiceKey, target.text).catch(() => {
+          fetchNeuralAudioClip(voiceOption.voiceKey, target.text, undefined, {
+            pageNumber: target.pageNumber,
+            sentenceIndex: target.sentenceIndex,
+          }).catch(() => {
             // Prefetch errors are retried cleanly when actually playing that sentence
           });
         }
@@ -384,7 +428,8 @@ export function useAudiobookPlayer({
         const clip = await fetchNeuralAudioClip(
           currentVoice.voiceKey,
           spokenText,
-          controller.signal
+          controller.signal,
+          clampedWordIdx === 0 ? { pageNumber, sentenceIndex: clampedIndex } : undefined
         );
 
         if (runIdRef.current !== currentRun || !isPlayingRef.current) {
@@ -662,6 +707,7 @@ export function useAudiobookPlayer({
     previewVoice,
     stopPreview,
     setSleepTimer,
+    clearMemoryAudioCache,
     clearError: () => setAudioError(null),
   };
 }

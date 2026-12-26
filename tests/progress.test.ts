@@ -26,6 +26,11 @@ import {
   findWordIndexAtProgress,
 } from '../src/lib/textParser.ts';
 import { DEFAULT_VOICE_ID, NEURAL_VOICES, resolveVoice } from '../src/data/voices.ts';
+import {
+  formatBytes,
+  makeOfflineClipKey,
+  summarizeOfflinePageStatus,
+} from '../src/lib/offlineAudioStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -284,5 +289,35 @@ describe('Neural voice catalog', () => {
     assert.equal(resolveVoice('studio:Kore').name, 'William');
     assert.equal(resolveVoice('device:com.apple.voice.compact.en-AU.Lee').name, 'William');
     assert.equal(resolveVoice('neural:en-GB-OliverNeural').name, 'Oliver');
+  });
+});
+
+describe('Offline chapter audio helpers', () => {
+  it('tracks per-chapter saved counts and formats storage sizes accurately', () => {
+    const { book, pages } = loadFixtureBook();
+    const page2 = pages[1];
+    const voiceKey = 'en-AU-WilliamMultilingualNeural';
+    const partialKeys = new Set([
+      makeOfflineClipKey(book.id, page2.pageNumber, voiceKey, 0),
+      makeOfflineClipKey(book.id, page2.pageNumber, voiceKey, 1),
+    ]);
+
+    const partial = summarizeOfflinePageStatus(book.id, page2, voiceKey, partialKeys);
+    assert.equal(partial.saved, 2);
+    assert.equal(partial.total, page2.sentences.length);
+    assert.equal(partial.complete, false);
+
+    const allKeys = new Set(
+      page2.sentences.map((_, idx) =>
+        makeOfflineClipKey(book.id, page2.pageNumber, voiceKey, idx)
+      )
+    );
+    const full = summarizeOfflinePageStatus(book.id, page2, voiceKey, allKeys);
+    assert.equal(full.complete, true);
+
+    assert.equal(formatBytes(0), '0 KB');
+    assert.equal(formatBytes(51200), '50 KB');
+    assert.equal(formatBytes(2.4 * 1024 * 1024), '2.4 MB');
+    assert.equal(formatBytes(14.8 * 1024 * 1024), '15 MB');
   });
 });

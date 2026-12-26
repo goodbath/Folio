@@ -141,6 +141,7 @@ export function ReaderView({
   );
 
   const player = useAudiobookPlayer({
+    bookId: book.id,
     pages,
     currentPageNumber: currentPageNum,
     voice: selectedVoice,
@@ -1035,10 +1036,13 @@ export function ReaderView({
 
       <ContentsSheet
         isOpen={isContentsOpen}
+        bookId={book.id}
         bookTitle={book.title}
         pages={pages}
         currentPageNumber={currentPageNum}
+        selectedVoice={selectedVoice}
         onSelectPage={jumpToPage}
+        onOfflineDataChanged={player.clearMemoryAudioCache}
         onClose={() => setIsContentsOpen(false)}
       />
     </div>

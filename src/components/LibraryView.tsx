@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import {
   FileUp,
+  HardDrive,
   Headphones,
   Loader2,
   Plus,
@@ -9,6 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import type { BookRecord, ReaderTheme } from '../types/book';
+import { formatBytes, type GlobalOfflineSummary } from '../lib/offlineAudioStore';
 import { BookCover } from './BookCover';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -18,9 +20,13 @@ interface LibraryViewProps {
   isImporting: boolean;
   importProgress: { current: number; total: number; fileName: string } | null;
   importError: string | null;
+  offlineSummary?: GlobalOfflineSummary;
+  hasDismissedStarters?: boolean;
   onImportFile: (file: File) => void;
   onOpenBook: (book: BookRecord, autoPlay?: boolean) => void;
   onDeleteBook: (bookId: string) => void;
+  onRestoreStarterBooks?: () => void;
+  onClearOfflineAudio?: () => void;
   onToggleThemeQuick: () => void;
   onClearImportError: () => void;
 }
@@ -31,9 +37,13 @@ export function LibraryView({
   isImporting,
   importProgress,
   importError,
+  offlineSummary,
+  hasDismissedStarters = false,
   onImportFile,
   onOpenBook,
   onDeleteBook,
+  onRestoreStarterBooks,
+  onClearOfflineAudio,
   onToggleThemeQuick,
   onClearImportError,
 }: LibraryViewProps) {
@@ -41,6 +51,7 @@ export function LibraryView({
   const [filter, setFilter] = useState<'all' | 'pdf' | 'starter'>('all');
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmClearOffline, setConfirmClearOffline] = useState(false);
 
   const sortedBooks = [...books].sort((a, b) => b.lastReadAt - a.lastReadAt);
   const continueBook = sortedBooks[0] ?? null;
@@ -319,7 +330,7 @@ export function LibraryView({
                     <BookCover book={book} />
                   </button>
 
-                  {book.source === 'pdf' && !isDeleting && (
+                  {!isDeleting && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -403,6 +414,64 @@ export function LibraryView({
           <p className="mt-4 text-sm text-ink-muted">
             No imported PDFs yet. Tap Import PDF to select a book or document from your phone.
           </p>
+        )}
+
+        {hasDismissedStarters && onRestoreStarterBooks && (
+          <div className="mt-6 flex items-center justify-start">
+            <button
+              type="button"
+              onClick={onRestoreStarterBooks}
+              className="text-xs font-medium text-ink-muted hover:text-ink underline underline-offset-4 transition-colors cursor-pointer"
+            >
+              Restore starter classics
+            </button>
+          </div>
+        )}
+
+        {offlineSummary && offlineSummary.totalBytes > 0 && onClearOfflineAudio && (
+          <div className="mt-12 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-hairline bg-elevated px-4 py-3.5 text-sm">
+            <div className="flex items-center gap-2.5 text-ink-secondary">
+              <HardDrive className="h-4 w-4 shrink-0 text-accent" />
+              <span className="tabular-nums">
+                <strong className="font-medium text-ink">
+                  {formatBytes(offlineSummary.totalBytes)}
+                </strong>{' '}
+                of offline audio stored across {offlineSummary.bookCount}{' '}
+                {offlineSummary.bookCount === 1 ? 'book' : 'books'}
+              </span>
+            </div>
+
+            {!confirmClearOffline ? (
+              <button
+                type="button"
+                onClick={() => setConfirmClearOffline(true)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-canvas px-3.5 text-xs font-medium text-ink-secondary hover:bg-subtle hover:text-ink transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Clean offline audio</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearOfflineAudio();
+                    setConfirmClearOffline(false);
+                  }}
+                  className="min-h-[36px] rounded-full bg-red-600 px-3.5 text-xs font-medium text-white cursor-pointer"
+                >
+                  Delete all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearOffline(false)}
+                  className="min-h-[36px] rounded-full border border-hairline bg-canvas px-3 text-xs font-medium text-ink-secondary cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
         )}
       </main>
 

@@ -3,11 +3,14 @@ import type { BookPage, BookRecord, ReaderPreferences } from './types/book';
 import { STARTER_BOOKS } from './data/starterBooks';
 import { parsePdfFile } from './lib/pdfEngine';
 import {
-  applyStarterProgress,
   deleteImportedBook,
+  dismissStarterBook,
+  filterVisibleStarterBooks,
+  loadDismissedStarterIds,
   loadImportedBooks,
   loadPdfData,
   loadPreferences,
+  restoreDismissedStarters,
   saveImportedBook,
   savePreferences,
   updateBookProgress,
@@ -19,12 +22,21 @@ import {
   removeBookProgressEntry,
   setActiveBookId,
 } from './lib/progressStore';
+import {
+  clearAllOfflineAudio,
+  deleteOfflineBook,
+  getGlobalOfflineSummary,
+  type GlobalOfflineSummary,
+} from './lib/offlineAudioStore';
 import { LibraryView } from './components/LibraryView';
 import { ReaderView } from './components/ReaderView';
 
 export default function App() {
   const [books, setBooks] = useState<BookRecord[]>(() =>
-    applyStarterProgress(STARTER_BOOKS)
+    filterVisibleStarterBooks(STARTER_BOOKS)
+  );
+  const [hasDismissedStarters, setHasDismissedStarters] = useState<boolean>(
+    () => loadDismissedStarterIds().length > 0
   );
   const [preferences, setPreferences] = useState<ReaderPreferences>(() =>
     loadPreferences()
@@ -42,7 +54,18 @@ export default function App() {
     fileName: string;
   } | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [offlineSummary, setOfflineSummary] = useState<GlobalOfflineSummary>({
+    totalBytes: 0,
+    totalClips: 0,
+    bookCount: 0,
+  });
   const didAttemptAutoResumeRef = useRef(false);
+
+  const refreshOfflineSummary = useCallback(() => {
+    getGlobalOfflineSummary().then(setOfflineSummary).catch(() => {
+      // Ignore storage read errors
+    });
+  }, []);
 
   // Sync theme to document root (paired with @custom-variant dark in src/index.css)
   useEffect(() => {
@@ -99,11 +122,11 @@ export default function App() {
 
     loadImportedBooks().then((imported) => {
       if (!active) return;
+      const visibleStarters = filterVisibleStarterBooks(STARTER_BOOKS);
       const merged =
-        imported.length > 0
-          ? [...imported, ...applyStarterProgress(STARTER_BOOKS)]
-          : applyStarterProgress(STARTER_BOOKS);
+        imported.length > 0 ? [...imported, ...visibleStarters] : visibleStarters;
       setBooks(merged);
+      setHasDismissedStarters(loadDismissedStarterIds().length > 0);
 
       if (!didAttemptAutoResumeRef.current && savedActiveId) {
         didAttemptAutoResumeRef.current = true;
@@ -116,10 +139,12 @@ export default function App() {
       }
     });
 
+    refreshOfflineSummary();
+
     return () => {
       active = false;
     };
-  }, [handleOpenBook]);
+  }, [handleOpenBook, refreshOfflineSummary]);
 
   const handleUpdatePreferences = useCallback((patch: Partial<ReaderPreferences>) => {
     setPreferences((prev) => ({ ...prev, ...patch }));
@@ -207,14 +232,36 @@ export default function App() {
   }, []);
 
   const handleDeleteBook = useCallback(async (bookId: string) => {
-    try {
-      await deleteImportedBook(bookId);
-    } catch {
-      // Proceed removing from UI list
+    const target = books.find((b) => b.id === bookId);
+    if (target?.source === 'starter') {
+      dismissStarterBook(bookId);
+      setHasDismissedStarters(true);
+    } else {
+      try {
+        await deleteImportedBook(bookId);
+      } catch {
+        // Proceed removing from UI list
+      }
     }
+    await deleteOfflineBook(bookId);
     removeBookProgressEntry(bookId);
     setBooks((prev) => prev.filter((b) => b.id !== bookId));
+    refreshOfflineSummary();
+  }, [books, refreshOfflineSummary]);
+
+  const handleRestoreStarterBooks = useCallback(() => {
+    restoreDismissedStarters();
+    setHasDismissedStarters(false);
+    setBooks((prev) => {
+      const pdfOnly = prev.filter((b) => b.source === 'pdf');
+      return [...pdfOnly, ...filterVisibleStarterBooks(STARTER_BOOKS)];
+    });
   }, []);
+
+  const handleClearOfflineAudio = useCallback(async () => {
+    await clearAllOfflineAudio();
+    refreshOfflineSummary();
+  }, [refreshOfflineSummary]);
 
   const handleSaveProgress = useCallback(
     (pageNumber: number, sentenceIndex: number, wordIndex = -1, scrollY = 0) => {
@@ -267,6 +314,7 @@ export default function App() {
           setActivePages([]);
           setActivePdfBuffer(null);
           setAutoPlayOnOpen(false);
+          refreshOfflineSummary();
         }}
         onUpdatePreferences={handleUpdatePreferences}
         onSaveProgress={handleSaveProgress}
@@ -281,9 +329,13 @@ export default function App() {
       isImporting={isImporting}
       importProgress={importProgress}
       importError={importError}
+      offlineSummary={offlineSummary}
+      hasDismissedStarters={hasDismissedStarters}
       onImportFile={handleImportFile}
       onOpenBook={handleOpenBook}
       onDeleteBook={handleDeleteBook}
+      onRestoreStarterBooks={handleRestoreStarterBooks}
+      onClearOfflineAudio={handleClearOfflineAudio}
       onToggleThemeQuick={handleToggleThemeQuick}
       onClearImportError={() => setImportError(null)}
     />
