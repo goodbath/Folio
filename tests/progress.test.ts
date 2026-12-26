@@ -35,6 +35,7 @@ import {
   collectUpcomingSentences,
   computeRetryDelayMs,
   fetchNeuralClipWithRetry,
+  getSentenceTrimEndMs,
   shouldRetryTtsStatus,
 } from '../src/lib/ttsBuffer.ts';
 
@@ -392,5 +393,19 @@ describe('Rolling TTS buffer & retry helpers', () => {
     assert.equal(calls, 3);
     assert.equal(result.audioBase64, 'AAA=');
     assert.equal(result.wordBoundaries.length, 1);
+  });
+
+  it('computes natural end trim point from word boundaries to skip trailing silence', () => {
+    assert.equal(getSentenceTrimEndMs([]), null);
+    assert.equal(
+      getSentenceTrimEndMs(
+        [
+          { offsetMs: 100, durationMs: 250, text: 'Hello' },
+          { offsetMs: 400, durationMs: 320, text: 'world' },
+        ],
+        180
+      ),
+      900
+    );
   });
 });

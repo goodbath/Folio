@@ -8,6 +8,7 @@ import {
   base64ToUint8Array,
   collectUpcomingSentences,
   fetchNeuralClipWithRetry,
+  getSentenceTrimEndMs,
 } from '../lib/ttsBuffer';
 
 interface UseAudiobookPlayerArgs {
@@ -163,19 +164,24 @@ export function useAudiobookPlayer({
     }
   }, []);
 
-  const stopAllAudio = useCallback(() => {
-    cancelVisualTimers();
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
-    if (audioElRef.current) {
-      audioElRef.current.onended = null;
-      audioElRef.current.onerror = null;
-      audioElRef.current.pause();
-      audioElRef.current.removeAttribute('src');
-    }
-  }, [cancelVisualTimers]);
+  const stopAllAudio = useCallback(
+    (options?: { preserveElement?: boolean }) => {
+      cancelVisualTimers();
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+      if (audioElRef.current) {
+        audioElRef.current.onended = null;
+        audioElRef.current.onerror = null;
+        if (!options?.preserveElement) {
+          audioElRef.current.pause();
+          audioElRef.current.removeAttribute('src');
+        }
+      }
+    },
+    [cancelVisualTimers]
+  );
 
   const stopPreview = useCallback(() => {
     if (previewAudioRef.current) {
@@ -389,9 +395,9 @@ export function useAudiobookPlayer({
     [runBufferPump]
   );
 
-  const speakSentenceRef = useRef<((pageNumber: number, sentenceIndex: number) => void) | null>(
-    null
-  );
+  const speakSentenceRef = useRef<
+    ((pageNumber: number, sentenceIndex: number, startWordIndex?: number, seamless?: boolean) => void) | null
+  >(null);
 
   const advanceAfterSentence = useCallback(
     (currentRun: number, pageNumber: number, sentenceIndex: number) => {
@@ -407,7 +413,7 @@ export function useAudiobookPlayer({
 
       const nextIndex = sentenceIndex + 1;
       if (nextIndex < page.sentences.length) {
-        speakSentenceRef.current?.(pageNumber, nextIndex);
+        speakSentenceRef.current?.(pageNumber, nextIndex, 0, true);
         return;
       }
 
@@ -435,9 +441,9 @@ export function useAudiobookPlayer({
           onPositionChangeRef.current(candidatePage, 0);
           window.setTimeout(() => {
             if (runIdRef.current === currentRun && isPlayingRef.current) {
-              speakSentenceRef.current?.(candidatePage, 0);
+              speakSentenceRef.current?.(candidatePage, 0, 0, true);
             }
-          }, 340);
+          }, 80);
           return;
         }
         candidatePage += 1;
@@ -451,9 +457,9 @@ export function useAudiobookPlayer({
   );
 
   const speakSentence = useCallback(
-    async (pageNumber: number, sentenceIndex: number, startWordIndex = 0) => {
+    async (pageNumber: number, sentenceIndex: number, startWordIndex = 0, seamless = false) => {
       const currentRun = ++runIdRef.current;
-      stopAllAudio();
+      stopAllAudio({ preserveElement: seamless });
       setAudioError(null);
 
       const page = pagesRef.current.find((pg) => pg.pageNumber === pageNumber);
@@ -525,14 +531,24 @@ export function useAudiobookPlayer({
           clip.wordBoundaries.length > 0
             ? alignWordBoundaries(spokenWords, clip.wordBoundaries)
             : [];
+        const trimEndMs = getSentenceTrimEndMs(clip.wordBoundaries);
+        let didAdvance = false;
+
+        const finishSentence = () => {
+          if (didAdvance || runIdRef.current !== currentRun) return;
+          didAdvance = true;
+          cancelVisualTimers();
+          advanceAfterSentence(currentRun, pageNumber, clampedIndex);
+        };
 
         const tickHighlight = () => {
-          if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+          if (didAdvance || runIdRef.current !== currentRun || !isPlayingRef.current) return;
+          const nowMs = audio.currentTime * 1000;
           if (alignedBoundaries.length > 0) {
-            const nowMs = audio.currentTime * 1000 + 35;
+            const syncMs = nowMs + 35;
             let matchedWord = alignedBoundaries[0].wordIndex;
             for (let i = 0; i < alignedBoundaries.length; i++) {
-              if (alignedBoundaries[i].offsetMs <= nowMs) {
+              if (alignedBoundaries[i].offsetMs <= syncMs) {
                 matchedWord = alignedBoundaries[i].wordIndex;
               } else {
                 break;
@@ -543,17 +559,25 @@ export function useAudiobookPlayer({
             const progress = Math.min(0.999, audio.currentTime / audio.duration);
             setActiveWordIndex(clampedWordIdx + findWordIndexAtProgress(spokenWords, progress));
           }
+
+          // Skip baked-in trailing silence once the final spoken word finishes
+          if (
+            trimEndMs !== null &&
+            nowMs > 120 &&
+            nowMs >= trimEndMs &&
+            !(audio.duration > 0 && Number.isFinite(audio.duration) && trimEndMs >= audio.duration * 1000 - 40)
+          ) {
+            finishSentence();
+            return;
+          }
+
           rafRef.current = requestAnimationFrame(tickHighlight);
         };
 
-        audio.onended = () => {
-          if (runIdRef.current !== currentRun) return;
-          cancelVisualTimers();
-          advanceAfterSentence(currentRun, pageNumber, clampedIndex);
-        };
+        audio.onended = finishSentence;
 
         audio.onerror = () => {
-          if (runIdRef.current !== currentRun) return;
+          if (didAdvance || runIdRef.current !== currentRun) return;
           cancelVisualTimers();
           isPlayingRef.current = false;
           setIsPlaying(false);

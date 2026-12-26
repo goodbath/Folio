@@ -14,6 +14,23 @@ export interface NeuralTtsResponsePayload {
 
 export const DEFAULT_BUFFER_AHEAD_COUNT = 10;
 export const DEFAULT_RETRY_ATTEMPTS = 3;
+// Edge TTS MP3 clips bake ~0.8–1.1s of dead trailing silence after the last word.
+// Keep a brief natural breath after the final word boundary before advancing.
+export const NATURAL_SENTENCE_TAIL_MS = 180;
+
+export function getSentenceTrimEndMs(
+  wordBoundaries: WordBoundary[],
+  tailMs: number = NATURAL_SENTENCE_TAIL_MS
+): number | null {
+  if (wordBoundaries.length === 0) return null;
+  let maxEndMs = 0;
+  for (const b of wordBoundaries) {
+    const endMs = b.offsetMs + Math.max(0, b.durationMs);
+    if (endMs > maxEndMs) maxEndMs = endMs;
+  }
+  if (maxEndMs <= 0) return null;
+  return maxEndMs + Math.max(0, tailMs);
+}
 
 export function base64ToUint8Array(base64: string): Uint8Array {
   const binary = atob(base64);
