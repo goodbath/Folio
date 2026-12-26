@@ -31,6 +31,12 @@ import {
   makeOfflineClipKey,
   summarizeOfflinePageStatus,
 } from '../src/lib/offlineAudioStore.ts';
+import {
+  collectUpcomingSentences,
+  computeRetryDelayMs,
+  fetchNeuralClipWithRetry,
+  shouldRetryTtsStatus,
+} from '../src/lib/ttsBuffer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -282,12 +288,14 @@ describe('Sentence & word highlight synchronization', () => {
 });
 
 describe('Neural voice catalog', () => {
-  it('defaults to William (Australian) and falls back cleanly for legacy voice IDs', () => {
+  it('defaults to Natasha (Australian) and maps legacy voice IDs to fast narrators', () => {
     assert.equal(NEURAL_VOICES.length, 8);
-    assert.equal(DEFAULT_VOICE_ID, 'neural:en-AU-WilliamMultilingualNeural');
-    assert.equal(resolveVoice(DEFAULT_VOICE_ID).name, 'William');
-    assert.equal(resolveVoice('studio:Kore').name, 'William');
-    assert.equal(resolveVoice('device:com.apple.voice.compact.en-AU.Lee').name, 'William');
+    assert.equal(DEFAULT_VOICE_ID, 'neural:en-AU-NatashaNeural');
+    assert.equal(resolveVoice(DEFAULT_VOICE_ID).name, 'Natasha');
+    assert.equal(resolveVoice('neural:en-AU-WilliamMultilingualNeural').name, 'Oliver');
+    assert.equal(resolveVoice('neural:en-US-AndrewMultilingualNeural').name, 'Brian');
+    assert.equal(resolveVoice('studio:Kore').name, 'Natasha');
+    assert.equal(resolveVoice('device:com.apple.voice.compact.en-AU.Lee').name, 'Natasha');
     assert.equal(resolveVoice('neural:en-GB-OliverNeural').name, 'Oliver');
   });
 });
@@ -296,7 +304,7 @@ describe('Offline chapter audio helpers', () => {
   it('tracks per-chapter saved counts and formats storage sizes accurately', () => {
     const { book, pages } = loadFixtureBook();
     const page2 = pages[1];
-    const voiceKey = 'en-AU-WilliamMultilingualNeural';
+    const voiceKey = 'en-AU-NatashaNeural';
     const partialKeys = new Set([
       makeOfflineClipKey(book.id, page2.pageNumber, voiceKey, 0),
       makeOfflineClipKey(book.id, page2.pageNumber, voiceKey, 1),
@@ -319,5 +327,70 @@ describe('Offline chapter audio helpers', () => {
     assert.equal(formatBytes(51200), '50 KB');
     assert.equal(formatBytes(2.4 * 1024 * 1024), '2.4 MB');
     assert.equal(formatBytes(14.8 * 1024 * 1024), '15 MB');
+  });
+});
+
+describe('Rolling TTS buffer & retry helpers', () => {
+  it('collects upcoming sentences seamlessly across page boundaries', () => {
+    const { pages } = loadFixtureBook();
+    const page1 = pages[0];
+    const targets = collectUpcomingSentences(
+      pages,
+      page1.pageNumber,
+      Math.max(0, page1.sentences.length - 2),
+      5,
+      true
+    );
+
+    assert.ok(targets.length >= 2);
+    assert.equal(targets[0].pageNumber, 1);
+    assert.equal(targets[0].sentenceIndex, page1.sentences.length - 1);
+    assert.equal(targets[1].pageNumber, 2);
+    assert.equal(targets[1].sentenceIndex, 0);
+
+    const samePageOnly = collectUpcomingSentences(
+      pages,
+      page1.pageNumber,
+      Math.max(0, page1.sentences.length - 2),
+      5,
+      false
+    );
+    assert.equal(samePageOnly.length, 1);
+  });
+
+  it('retries transient upstream errors and backs off cleanly', async () => {
+    assert.equal(shouldRetryTtsStatus(502), true);
+    assert.equal(shouldRetryTtsStatus(429), true);
+    assert.equal(shouldRetryTtsStatus(400), false);
+    assert.ok(computeRetryDelayMs(0) < computeRetryDelayMs(1));
+    assert.ok(computeRetryDelayMs(1) < computeRetryDelayMs(2));
+
+    let calls = 0;
+    const mockFetch: typeof fetch = async () => {
+      calls += 1;
+      if (calls < 3) {
+        return new Response(JSON.stringify({ error: 'Temporary drop' }), { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({
+          audioBase64: 'AAA=',
+          mimeType: 'audio/mpeg',
+          wordBoundaries: [{ offsetMs: 0, durationMs: 120, text: 'Hello' }],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const result = await fetchNeuralClipWithRetry({
+      voiceKey: 'en-AU-NatashaNeural',
+      text: 'Hello',
+      maxAttempts: 3,
+      retryDelayFn: () => 0,
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(calls, 3);
+    assert.equal(result.audioBase64, 'AAA=');
+    assert.equal(result.wordBoundaries.length, 1);
   });
 });

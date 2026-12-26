@@ -12,15 +12,33 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const ALLOWED_NEURAL_VOICES: ReadonlySet<string> = new Set([
-  'en-AU-WilliamMultilingualNeural',
   'en-AU-NatashaNeural',
-  'en-US-AndrewMultilingualNeural',
-  'en-US-AvaMultilingualNeural',
-  'en-US-BrianMultilingualNeural',
-  'en-US-EmmaMultilingualNeural',
   'en-GB-OliverNeural',
+  'en-GB-RyanNeural',
   'en-GB-HollieNeural',
+  'en-US-BrianNeural',
+  'en-US-GuyNeural',
+  'en-US-AvaNeural',
+  'en-US-EmmaNeural',
 ]);
+
+// Map older multilingual/flaky voice keys to fast, reliable standard equivalents
+const LEGACY_VOICE_FALLBACKS: Record<string, string> = {
+  'en-AU-WilliamMultilingualNeural': 'en-GB-OliverNeural',
+  'en-AU-WilliamNeural': 'en-GB-OliverNeural',
+  'en-US-AndrewMultilingualNeural': 'en-US-BrianNeural',
+  'en-US-AndrewNeural': 'en-US-BrianNeural',
+  'en-US-AvaMultilingualNeural': 'en-US-AvaNeural',
+  'en-US-BrianMultilingualNeural': 'en-US-BrianNeural',
+  'en-US-EmmaMultilingualNeural': 'en-US-EmmaNeural',
+};
+
+const DEFAULT_NEURAL_VOICE = 'en-AU-NatashaNeural';
+
+function resolveServerVoice(requested: string): string {
+  if (ALLOWED_NEURAL_VOICES.has(requested)) return requested;
+  return LEGACY_VOICE_FALLBACKS[requested] ?? DEFAULT_NEURAL_VOICE;
+}
 
 function escapeXml(input: string): string {
   return input
@@ -44,33 +62,62 @@ interface RawMetadataChunk {
   }>;
 }
 
-const app = express();
-app.use(express.json({ limit: '1mb' }));
+interface SynthesizedClip {
+  audioBase64: string;
+  mimeType: string;
+  wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
+}
 
-app.post('/api/neural-tts', async (req, res) => {
-  const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
-  const requestedVoice =
-    typeof req.body?.voice === 'string'
-      ? req.body.voice
-      : 'en-AU-WilliamMultilingualNeural';
-  const text = rawText.replace(/\s+/g, ' ').trim();
+const SERVER_CACHE_LIMIT = 200;
+const serverClipCache = new Map<string, SynthesizedClip>();
+const inflightSynths = new Map<string, Promise<SynthesizedClip>>();
 
-  if (!text) {
-    res.status(400).json({ error: 'Text is required for narration.' });
-    return;
+function getCachedClip(key: string): SynthesizedClip | undefined {
+  const existing = serverClipCache.get(key);
+  if (!existing) return undefined;
+  // Refresh LRU order
+  serverClipCache.delete(key);
+  serverClipCache.set(key, existing);
+  return existing;
+}
+
+function setCachedClip(key: string, clip: SynthesizedClip): void {
+  if (serverClipCache.size >= SERVER_CACHE_LIMIT) {
+    const oldestKey = serverClipCache.keys().next().value;
+    if (oldestKey) serverClipCache.delete(oldestKey);
   }
-  if (text.length > 2200) {
-    res.status(400).json({ error: 'Text chunk exceeds maximum length.' });
-    return;
+  serverClipCache.set(key, clip);
+}
+
+// Gentle FIFO concurrency limiter to prevent upstream throttling during rapid buffering
+const MAX_CONCURRENT_SYNTHS = 3;
+let activeSynths = 0;
+const synthWaitQueue: Array<() => void> = [];
+
+async function withSynthSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeSynths >= MAX_CONCURRENT_SYNTHS) {
+    await new Promise<void>((resolve) => {
+      synthWaitQueue.push(resolve);
+    });
   }
+  activeSynths += 1;
+  try {
+    return await fn();
+  } finally {
+    activeSynths -= 1;
+    const next = synthWaitQueue.shift();
+    if (next) next();
+  }
+}
 
-  const voice = ALLOWED_NEURAL_VOICES.has(requestedVoice)
-    ? requestedVoice
-    : 'en-AU-WilliamMultilingualNeural';
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
+async function synthesizeOnce(voice: string, text: string): Promise<SynthesizedClip> {
   const tts = new MsEdgeTTS({
-    connectionTimeoutMs: 8000,
-    synthesisTimeoutMs: 12000,
+    connectionTimeoutMs: 10000,
+    synthesisTimeoutMs: 20000,
   });
 
   try {
@@ -134,32 +181,95 @@ app.post('/api/neural-tts', async (req, res) => {
 
     const audioBuffer = Buffer.concat(audioChunks);
     if (audioBuffer.length === 0) {
-      res.status(502).json({ error: 'No audio returned from the neural voice service.' });
-      return;
+      throw new Error('No audio returned from the neural voice service.');
     }
 
     wordBoundaries.sort((a, b) => a.offsetMs - b.offsetMs);
 
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json({
+    return {
       audioBase64: audioBuffer.toString('base64'),
       mimeType: 'audio/mpeg',
       wordBoundaries,
-    });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Unable to generate neural audio.';
-    console.error('[NeuralTTS]', message);
-    res.status(502).json({
-      error:
-        'Could not reach the free neural voice service right now. Try again or switch to another voice.',
-    });
+    };
   } finally {
     try {
       tts.close();
     } catch {
       // Ignore cleanup errors
     }
+  }
+}
+
+async function synthesizeWithRetry(voice: string, text: string): Promise<SynthesizedClip> {
+  const key = `${voice}::${text}`;
+  const cached = getCachedClip(key);
+  if (cached) return cached;
+
+  const existing = inflightSynths.get(key);
+  if (existing) return existing;
+
+  const job = withSynthSlot(async () => {
+    const retryDelaysMs = [350, 900, 1800];
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        const clip = await synthesizeOnce(voice, text);
+        setCachedClip(key, clip);
+        return clip;
+      } catch (err) {
+        lastError = err;
+        if (attempt < retryDelaysMs.length) {
+          await sleep(retryDelaysMs[attempt]);
+        }
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Unable to generate neural audio.');
+  });
+
+  inflightSynths.set(key, job);
+  try {
+    return await job;
+  } finally {
+    inflightSynths.delete(key);
+  }
+}
+
+const app = express();
+app.use(express.json({ limit: '1mb' }));
+
+app.post('/api/neural-tts', async (req, res) => {
+  const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+  const requestedVoice =
+    typeof req.body?.voice === 'string' ? req.body.voice : DEFAULT_NEURAL_VOICE;
+  const text = rawText.replace(/\s+/g, ' ').trim();
+
+  if (!text) {
+    res.status(400).json({ error: 'Text is required for narration.' });
+    return;
+  }
+  if (text.length > 2200) {
+    res.status(400).json({ error: 'Text chunk exceeds maximum length.' });
+    return;
+  }
+
+  const voice = resolveServerVoice(requestedVoice);
+
+  try {
+    const clip = await synthesizeWithRetry(voice, text);
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(clip);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unable to generate neural audio.';
+    console.error('[NeuralTTS]', message);
+    res.status(502).json({
+      error:
+        'Could not reach the voice service right now. Folio will keep trying when you tap Play or Download.',
+    });
   }
 });
 

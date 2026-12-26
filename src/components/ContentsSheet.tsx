@@ -8,7 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { BookPage, VoiceOption, WordBoundary } from '../types/book';
+import type { BookPage, VoiceOption } from '../types/book';
 import {
   deleteOfflineBook,
   deleteOfflinePage,
@@ -19,6 +19,11 @@ import {
   summarizeOfflinePageStatus,
   type BookOfflineSummary,
 } from '../lib/offlineAudioStore';
+import {
+  abortableSleep,
+  base64ToUint8Array,
+  fetchNeuralClipWithRetry,
+} from '../lib/ttsBuffer';
 
 interface ContentsSheetProps {
   isOpen: boolean;
@@ -32,13 +37,10 @@ interface ContentsSheetProps {
   onClose: () => void;
 }
 
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
+function uint8ToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
 }
 
 export function ContentsSheet({
@@ -102,9 +104,11 @@ export function ContentsSheet({
     controller: AbortController,
     existingKeys: Set<string>,
     onStep?: () => void
-  ) => {
+  ): Promise<number> => {
+    let failedCount = 0;
+
     for (let sIdx = 0; sIdx < page.sentences.length; sIdx++) {
-      if (cancelledRef.current) return;
+      if (cancelledRef.current) return failedCount;
       const sentence = page.sentences[sIdx];
       const key = makeOfflineClipKey(bookId, page.pageNumber, selectedVoice.voiceKey, sIdx);
       if (existingKeys.has(key)) {
@@ -112,45 +116,51 @@ export function ContentsSheet({
         continue;
       }
 
-      const response = await fetch('/api/neural-tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ voice: selectedVoice.voiceKey, text: sentence.text }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        let msg = 'Could not download audio for this chapter.';
-        try {
-          const payload = (await response.json()) as { error?: string };
-          if (payload.error) msg = payload.error;
-        } catch {
-          // Keep default error
-        }
-        throw new Error(msg);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error("You're offline. Connect to Wi-Fi or cellular to finish downloading.");
       }
 
-      const payload = (await response.json()) as {
-        audioBase64: string;
-        mimeType?: string;
-        wordBoundaries?: WordBoundary[];
-      };
+      try {
+        const payload = await fetchNeuralClipWithRetry({
+          voiceKey: selectedVoice.voiceKey,
+          text: sentence.text,
+          signal: controller.signal,
+          maxAttempts: 3,
+        });
 
-      const audioBytes = base64ToArrayBuffer(payload.audioBase64);
-      await saveOfflineClip({
-        bookId,
-        pageNumber: page.pageNumber,
-        sentenceIndex: sIdx,
-        voiceKey: selectedVoice.voiceKey,
-        text: sentence.text,
-        audioBytes,
-        mimeType: payload.mimeType || 'audio/mpeg',
-        wordBoundaries: payload.wordBoundaries ?? [],
-      });
+        const bytes = base64ToUint8Array(payload.audioBase64);
+        await saveOfflineClip({
+          bookId,
+          pageNumber: page.pageNumber,
+          sentenceIndex: sIdx,
+          voiceKey: selectedVoice.voiceKey,
+          text: sentence.text,
+          audioBytes: uint8ToArrayBuffer(bytes),
+          mimeType: payload.mimeType,
+          wordBoundaries: payload.wordBoundaries,
+        });
 
-      existingKeys.add(key);
-      onStep?.();
+        existingKeys.add(key);
+        onStep?.();
+        // Gentle spacing keeps long chapter downloads flowing steadily
+        if (sIdx < page.sentences.length - 1) {
+          await abortableSleep(150, controller.signal);
+        }
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw err;
+        }
+        // Skip only this clip after retries so the rest of the chapter still buffers cleanly
+        failedCount += 1;
+        onStep?.();
+        await abortableSleep(600, controller.signal);
+      }
     }
+
+    return failedCount;
   };
 
   const handleDownloadPage = async (page: BookPage) => {
@@ -174,10 +184,15 @@ export function ContentsSheet({
     setProgress({ done: 0, total });
 
     try {
-      await downloadSinglePage(page, controller, existingKeys, () => {
+      const failedCount = await downloadSinglePage(page, controller, existingKeys, () => {
         done += 1;
         setProgress({ done, total });
       });
+      if (failedCount > 0 && !cancelledRef.current) {
+        setOfflineError(
+          `${failedCount} ${failedCount === 1 ? 'sentence' : 'sentences'} couldn't download yet. Tap Download again to retry only the missing ones.`
+        );
+      }
     } catch (err: unknown) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
         setOfflineError(
@@ -213,16 +228,23 @@ export function ContentsSheet({
     const existingKeys = new Set(summary.savedKeysForVoice);
     const total = readablePages.reduce((sum, p) => sum + p.sentences.length, 0);
     let done = 0;
+    let totalFailed = 0;
     setProgress({ done: 0, total });
 
     try {
       for (const page of readablePages) {
         if (cancelledRef.current) break;
         setDownloadingPage(page.pageNumber);
-        await downloadSinglePage(page, controller, existingKeys, () => {
+        const failed = await downloadSinglePage(page, controller, existingKeys, () => {
           done += 1;
           setProgress({ done, total });
         });
+        totalFailed += failed;
+      }
+      if (totalFailed > 0 && !cancelledRef.current) {
+        setOfflineError(
+          `${totalFailed} ${totalFailed === 1 ? 'sentence' : 'sentences'} couldn't download yet. Tap Download all again to fill only the missing ones.`
+        );
       }
     } catch (err: unknown) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
