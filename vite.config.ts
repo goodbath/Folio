@@ -12,13 +12,13 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png'],
+        includeAssets: ['icon.svg', 'spoken-folio-icon.jpg'],
         manifest: {
           id: '/',
-          name: 'Folio — PDF Audiobook Reader',
-          short_name: 'Folio',
+          name: 'Spoken Folio — Audiobook Reader',
+          short_name: 'Spoken Folio',
           description:
-            'Import PDF books from your phone, listen with natural voices, follow along with live text highlighting, and turn pages automatically.',
+            'Import PDF, EPUB, Word, TXT, Markdown, HTML, and RTF books, listen with natural voices, follow along with live highlighting, and keep listening with your screen locked.',
           theme_color: '#141416',
           background_color: '#141416',
           display: 'standalone',
@@ -26,27 +26,27 @@ export default defineConfig(() => {
           scope: '/',
           icons: [
             {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
+              src: '/icon.svg',
+              sizes: 'any',
+              type: 'image/svg+xml',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
+              src: '/spoken-folio-icon.jpg',
+              sizes: '1024x1024',
+              type: 'image/jpeg',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
+              src: '/spoken-folio-icon.jpg',
+              sizes: '1024x1024',
+              type: 'image/jpeg',
               purpose: 'maskable',
             },
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2,mjs}'],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

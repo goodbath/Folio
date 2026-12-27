@@ -11,8 +11,10 @@ import {
 } from 'lucide-react';
 import type { BookRecord, ReaderTheme } from '../types/book';
 import { formatBytes, type GlobalOfflineSummary } from '../lib/offlineAudioStore';
+import { ACCEPTED_FILE_INPUT } from '../lib/documentEngine';
 import { BookCover } from './BookCover';
 import { PWAInstallButton } from './PWAInstallButton';
+import { SpokenFolioLogo } from './SpokenFolioLogo';
 
 interface LibraryViewProps {
   books: BookRecord[];
@@ -104,7 +106,7 @@ export function LibraryView({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf,application/pdf"
+        accept={ACCEPTED_FILE_INPUT}
         className="hidden"
         onChange={handleFileChange}
       />
@@ -112,9 +114,12 @@ export function LibraryView({
       {/* Top Navigation Bar */}
       <header className="sticky top-0 z-30 border-b border-hairline bg-chrome backdrop-blur-xl pt-safe">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-6 px-5 sm:px-8">
-          <span className="font-serif text-xl font-semibold tracking-tight text-ink whitespace-nowrap shrink-0">
-            Folio
-          </span>
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <SpokenFolioLogo className="h-7 w-auto shrink-0 text-[#0B1F44] dark:text-[#FBF4E4]" />
+            <span className="font-serif text-xl font-semibold tracking-tight text-ink">
+              Spoken Folio
+            </span>
+          </div>
 
           <nav
             aria-label="Library sections"
@@ -136,7 +141,7 @@ export function LibraryView({
                 filter === 'pdf' ? 'text-ink underline underline-offset-8 decoration-2' : 'hover:text-ink'
               }`}
             >
-              My PDFs
+              My Imports
             </button>
             <button
               type="button"
@@ -176,7 +181,7 @@ export function LibraryView({
               ) : (
                 <Plus className="h-4 w-4" strokeWidth={2.2} />
               )}
-              <span>Add PDF</span>
+              <span>Add Book</span>
             </button>
           </div>
         </div>
@@ -306,7 +311,7 @@ export function LibraryView({
                   filter === tab ? 'bg-elevated text-ink shadow-sm' : 'text-ink-secondary'
                 }`}
               >
-                {tab === 'all' ? 'All' : tab === 'pdf' ? 'PDFs' : 'Classics'}
+                {tab === 'all' ? 'All' : tab === 'pdf' ? 'Imports' : 'Classics'}
               </button>
             ))}
           </div>
@@ -402,9 +407,9 @@ export function LibraryView({
           >
             <FileUp className="h-6 w-6" strokeWidth={1.6} />
             <div>
-              <p className="text-sm font-medium text-ink">Import PDF</p>
+              <p className="text-sm font-medium text-ink">Import Book</p>
               <p className="mt-1 text-xs text-ink-muted leading-snug">
-                Choose from Files or drop here
+                PDF, EPUB, Word, TXT, MD, HTML, RTF
               </p>
             </div>
           </button>
@@ -412,7 +417,7 @@ export function LibraryView({
 
         {filter === 'pdf' && filteredBooks.length === 0 && (
           <p className="mt-4 text-sm text-ink-muted">
-            No imported PDFs yet. Tap Import PDF to select a book or document from your phone.
+            No imported books yet. Tap Import Book to add a PDF, EPUB, Word (.docx), TXT, Markdown, HTML, or RTF file.
           </p>
         )}
 
@@ -485,10 +490,10 @@ export function LibraryView({
           <div className="flex max-w-sm flex-col items-center rounded-2xl border-2 border-dashed border-accent bg-elevated p-10 text-center">
             <FileUp className="h-9 w-9 text-accent" strokeWidth={1.6} />
             <p className="mt-3 font-serif text-xl font-semibold text-ink">
-              Drop PDF to add to Folio
+              Drop file to add to Spoken Folio
             </p>
             <p className="mt-1 text-sm text-ink-secondary">
-              Pages are extracted locally and saved for listening.
+              PDF, EPUB, Word (.docx), TXT, Markdown, HTML, and RTF are read locally on your device.
             </p>
           </div>
         </div>

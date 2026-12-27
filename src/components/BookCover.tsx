@@ -26,11 +26,17 @@ export function BookCover({ book, className = '', priority = false }: BookCoverP
           className="h-full w-full object-cover object-center"
         />
       ) : (
-        <div className="flex h-full w-full flex-col justify-between bg-gradient-to-br from-[#2b303a] via-[#1f242d] to-[#14171c] p-4 text-white">
-          <div className="flex items-center justify-between opacity-70">
+        <div
+          className={`flex h-full w-full flex-col justify-between bg-gradient-to-br ${
+            book.coverTone || 'from-[#2b303a] via-[#1f242d] to-[#14171c]'
+          } p-4 text-white`}
+        >
+          <div className="flex items-center justify-between opacity-75">
             <BookOpen className="h-4 w-4" strokeWidth={1.6} />
             <span className="font-mono text-[10px] tracking-wide tabular-nums">
-              {book.pageCount}p
+              {book.format && book.format !== 'pdf'
+                ? `${book.format.toUpperCase()} · ${book.pageCount}p`
+                : `${book.pageCount}p`}
             </span>
           </div>
           <div>

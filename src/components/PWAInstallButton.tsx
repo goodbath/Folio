@@ -36,7 +36,7 @@ export function PWAInstallButton() {
           }
         }}
         className="inline-flex h-10 items-center gap-1.5 rounded-full border border-hairline bg-elevated px-3.5 text-xs font-medium text-ink hover:bg-subtle transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        aria-label="Install Folio app"
+        aria-label="Install Spoken Folio app"
       >
         <Download className="h-3.5 w-3.5" strokeWidth={2} />
         <span>{isIOS ? 'Get App' : 'Install'}</span>
@@ -47,7 +47,7 @@ export function PWAInstallButton() {
           className="fixed inset-0 z-50 flex items-end justify-center sm:items-center"
           role="dialog"
           aria-modal="true"
-          aria-label="Install Folio on your device"
+          aria-label="Install Spoken Folio on your device"
         >
           <div
             className="backdrop-enter absolute inset-0 bg-black/45 backdrop-blur-[2px]"
@@ -57,7 +57,7 @@ export function PWAInstallButton() {
           <div className="sheet-enter relative z-10 w-full max-w-sm rounded-t-3xl border border-hairline bg-elevated p-6 text-ink shadow-2xl sm:rounded-3xl pb-safe">
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-base font-semibold text-ink">
-                {isIOS ? 'Add Folio to your iPhone' : 'Install Folio'}
+                {isIOS ? 'Add Spoken Folio to your iPhone' : 'Install Spoken Folio'}
               </h2>
               <button
                 type="button"
@@ -71,7 +71,7 @@ export function PWAInstallButton() {
 
             {isInIframe && (
               <p className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-relaxed text-ink">
-                You are viewing Folio inside the preview frame. Publish or open Folio’s standalone link in <strong className="font-medium">Safari</strong> first—Safari cannot install an app directly from inside a preview frame.
+                You are viewing Spoken Folio inside the preview frame. Publish or open Spoken Folio’s standalone link in <strong className="font-medium">Safari</strong> first—Safari cannot install an app directly from inside a preview frame.
               </p>
             )}
 
@@ -92,7 +92,7 @@ export function PWAInstallButton() {
               </div>
             ) : (
               <p className="mt-3 text-sm leading-relaxed text-ink-secondary">
-                Open your browser menu and choose <strong className="font-medium text-ink">Install app</strong> or <strong className="font-medium text-ink">Add to Home screen</strong> to launch Folio full-screen like a standalone app.
+                Open your browser menu and choose <strong className="font-medium text-ink">Install app</strong> or <strong className="font-medium text-ink">Add to Home screen</strong> to launch Spoken Folio full-screen like a standalone app.
               </p>
             )}
 

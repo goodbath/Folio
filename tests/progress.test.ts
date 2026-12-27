@@ -38,6 +38,20 @@ import {
   getSentenceTrimEndMs,
   shouldRetryTtsStatus,
 } from '../src/lib/ttsBuffer.ts';
+import {
+  findTimelineEntryAtMs,
+  parseMp3Frames,
+  stitchMp3Segments,
+  trimMp3TrailingSilence,
+} from '../src/lib/mp3Stitch.ts';
+import {
+  detectDocumentFormat,
+  extractParagraphsFromHtml,
+  paginateParagraphs,
+  parseEpubBuffer,
+  parseMarkdownParagraphs,
+  parseRtfParagraphs,
+} from '../src/lib/documentEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -407,5 +421,157 @@ describe('Rolling TTS buffer & retry helpers', () => {
       ),
       900
     );
+  });
+});
+
+function makeSyntheticEdgeMp3(frameCount: number): Uint8Array {
+  // MPEG-2 Layer III, 24 kHz, 48 kbps, mono -> 144 bytes / 24 ms per frame (header: FF F3 64 C4)
+  const frameSize = 144;
+  const bytes = new Uint8Array(frameCount * frameSize);
+  for (let i = 0; i < frameCount; i++) {
+    const off = i * frameSize;
+    bytes[off] = 0xff;
+    bytes[off + 1] = 0xf3;
+    bytes[off + 2] = 0x64;
+    bytes[off + 3] = 0xc4;
+  }
+  return bytes;
+}
+
+describe('Continuous MP3 stitching for background playback', () => {
+  it('parses MPEG-2 Layer III frames and trims dead trailing silence cleanly', () => {
+    // 100 frames = 2400 ms; word ends at 1200 ms -> keep ~1380 ms (58 frames = 1392 ms)
+    const raw = makeSyntheticEdgeMp3(100);
+    const frames = parseMp3Frames(raw);
+    assert.equal(frames.length, 100);
+    assert.equal(frames[0].length, 144);
+    assert.equal(frames[0].durationMs, 24);
+
+    const trimmed = trimMp3TrailingSilence(
+      raw,
+      [{ offsetMs: 100, durationMs: 1100, text: 'Hello' }],
+      180
+    );
+    assert.equal(trimmed.durationMs, 58 * 24);
+    assert.equal(trimmed.bytes.byteLength, 58 * 144);
+  });
+
+  it('stitches multiple sentences into one continuous MP3 timeline with shifted word offsets', () => {
+    const segA = makeSyntheticEdgeMp3(60); // 1440 ms raw
+    const segB = makeSyntheticEdgeMp3(50); // 1200 ms raw
+
+    const result = stitchMp3Segments(
+      [
+        {
+          pageNumber: 1,
+          sentenceIndex: 0,
+          startWordIndex: 0,
+          spokenWords: [{ text: 'First', start: 0, end: 5, weight: 1 }],
+          wordBoundaries: [{ offsetMs: 100, durationMs: 400, text: 'First' }],
+          audioBytes: segA,
+        },
+        {
+          pageNumber: 1,
+          sentenceIndex: 1,
+          startWordIndex: 0,
+          spokenWords: [{ text: 'Second', start: 0, end: 6, weight: 1 }],
+          wordBoundaries: [{ offsetMs: 100, durationMs: 400, text: 'Second' }],
+          audioBytes: segB,
+        },
+      ],
+      180
+    );
+
+    assert.equal(result.timeline.length, 2);
+    assert.equal(result.timeline[0].startMs, 0);
+    assert.equal(result.timeline[0].endMs, result.timeline[1].startMs);
+    assert.equal(result.totalDurationMs, result.timeline[1].endMs);
+    assert.equal(
+      result.timeline[1].alignedBoundaries[0].offsetMs,
+      result.timeline[1].startMs + 100
+    );
+    assert.equal(
+      findTimelineEntryAtMs(result.timeline, result.timeline[1].startMs + 50)?.sentenceIndex,
+      1
+    );
+  });
+});
+
+describe('Multi-format document import', () => {
+  it('detects PDF, EPUB, Word (.docx), TXT, Markdown, HTML, and RTF files accurately', () => {
+    assert.equal(detectDocumentFormat('Novel.pdf'), 'pdf');
+    assert.equal(detectDocumentFormat('Book.epub'), 'epub');
+    assert.equal(detectDocumentFormat('Report.docx'), 'docx');
+    assert.equal(detectDocumentFormat('Notes.md'), 'md');
+    assert.equal(detectDocumentFormat('Article.html'), 'html');
+    assert.equal(detectDocumentFormat('Essay.rtf'), 'rtf');
+    assert.equal(detectDocumentFormat('Story.txt'), 'txt');
+    assert.equal(detectDocumentFormat('Legacy.doc'), null);
+    assert.equal(detectDocumentFormat('Archive.zip'), null);
+  });
+
+  it('parses Markdown, HTML, and RTF cleanly without narration artifacts', () => {
+    const md = parseMarkdownParagraphs(
+      '# Great Story\n\nRead **carefully** with a [link](https://example.com).\n\n```\nignored code\n```'
+    );
+    assert.equal(md.title, 'Great Story');
+    assert.equal(md.paragraphs.length, 2);
+    assert.equal(md.paragraphs[1].text, 'Read carefully with a link.');
+
+    const html = extractParagraphsFromHtml(
+      '<html><head><title>Web Article</title><style>body{color:red}</style></head><body><h1>Heading</h1><p>First &amp; second.</p><script>bad()</script></body></html>'
+    );
+    assert.equal(html.title, 'Web Article');
+    assert.equal(html.paragraphs.length, 2);
+    assert.equal(html.paragraphs[0].isHeading, true);
+    assert.equal(html.paragraphs[1].text, 'First & second.');
+
+    const rtf = parseRtfParagraphs(
+      '{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}Hello world.\\par Second paragraph.\\par}'
+    );
+    assert.equal(rtf.length, 2);
+    assert.equal(rtf[0].text, 'Hello world.');
+    assert.equal(rtf[1].text, 'Second paragraph.');
+  });
+
+  it('parses a real EPUB archive in spine order with metadata and pagination', async () => {
+    const JSZip = (await import('jszip')).default;
+    const zip = new JSZip();
+    zip.file(
+      'META-INF/container.xml',
+      '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+    );
+    zip.file(
+      'OEBPS/content.opf',
+      '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test EPUB</dc:title><dc:creator>Ada Lovelace</dc:creator></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>'
+    );
+    zip.file(
+      'OEBPS/ch1.xhtml',
+      '<html><body><h1>Chapter One</h1><p>The engine began to turn gently.</p></body></html>'
+    );
+    zip.file(
+      'OEBPS/ch2.xhtml',
+      '<html><body><h1>Chapter Two</h1><p>Numbers wove themselves into music.</p></body></html>'
+    );
+
+    const buf = await zip.generateAsync({ type: 'arraybuffer' });
+    const parsed = await parseEpubBuffer(buf, 'test.epub');
+    assert.equal(parsed.format, 'epub');
+    assert.equal(parsed.title, 'Test EPUB');
+    assert.equal(parsed.author, 'Ada Lovelace');
+    assert.equal(parsed.pages.length, 2);
+    assert.equal(parsed.pages[0].title, 'Chapter One');
+    assert.equal(parsed.pages[1].title, 'Chapter Two');
+    assert.ok(parsed.pages[0].sentences.length >= 2);
+
+    const split = paginateParagraphs(
+      Array.from({ length: 12 }, (_, i) => ({
+        text: `Paragraph ${i + 1} `.repeat(35),
+        isHeading: false,
+      })),
+      1,
+      200
+    );
+    assert.ok(split.length >= 2);
   });
 });

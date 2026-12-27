@@ -142,6 +142,8 @@ export function ReaderView({
 
   const player = useAudiobookPlayer({
     bookId: book.id,
+    bookTitle: book.title,
+    bookAuthor: book.author,
     pages,
     currentPageNumber: currentPageNum,
     voice: selectedVoice,

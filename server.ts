@@ -268,7 +268,7 @@ app.post('/api/neural-tts', async (req, res) => {
     console.error('[NeuralTTS]', message);
     res.status(502).json({
       error:
-        'Could not reach the voice service right now. Folio will keep trying when you tap Play or Download.',
+        'Could not reach the voice service right now. Spoken Folio will keep trying when you tap Play or Download.',
     });
   }
 });
@@ -320,7 +320,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Folio server running at http://localhost:${PORT}`);
+    console.log(`Spoken Folio server running at http://localhost:${PORT}`);
   });
 }
 

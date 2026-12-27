@@ -55,11 +55,14 @@ export interface BookPage {
   sentences: ReaderSentence[];
 }
 
+export type BookFormat = 'pdf' | 'epub' | 'docx' | 'txt' | 'md' | 'html' | 'rtf';
+
 export interface BookRecord {
   id: string;
   title: string;
   author: string;
   source: 'pdf' | 'starter';
+  format?: BookFormat;
   coverUrl?: string;
   coverTone?: string;
   pageCount: number;
@@ -70,7 +73,7 @@ export interface BookRecord {
   lastReadAt: number;
   addedAt: number;
   fileSizeBytes?: number;
-  /** Starter books include pages inline; imported PDFs store pages in IndexedDB */
+  /** Starter books include pages inline; imported books store pages in IndexedDB */
   pages?: BookPage[];
 }
 

@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BookPage, BookRecord, ReaderPreferences } from './types/book';
 import { STARTER_BOOKS } from './data/starterBooks';
-import { parsePdfFile } from './lib/pdfEngine';
+import {
+  SUPPORTED_FORMATS_LABEL,
+  detectDocumentFormat,
+  parseDocumentFile,
+} from './lib/documentEngine';
 import {
   deleteImportedBook,
   dismissStarterBook,
@@ -104,12 +108,13 @@ export default function App() {
     if (!stored) {
       setActiveBookId(null);
       setImportError(
-        `Could not reopen “${book.title}” from device storage. Please import the PDF again.`
+        `Could not reopen “${book.title}” from device storage. Please import the file again.`
       );
       return;
     }
+    const isPdf = (book.format ?? 'pdf') === 'pdf';
     setActivePages(stored.pages);
-    setActivePdfBuffer(stored.buffer);
+    setActivePdfBuffer(isPdf ? stored.buffer : null);
     setAutoPlayOnOpen(autoPlay);
     setActiveBook(book);
     setActiveBookId(book.id);
@@ -158,10 +163,16 @@ export default function App() {
   }, []);
 
   const handleImportFile = useCallback(async (file: File) => {
-    const isPdf =
-      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (!isPdf) {
-      setImportError('Please select a PDF file (.pdf).');
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.doc') && !lowerName.endsWith('.docx')) {
+      setImportError(
+        'Older binary .doc files are not supported yet. Save it as .docx or PDF and import again.'
+      );
+      return;
+    }
+    const detectedFormat = detectDocumentFormat(file.name, file.type);
+    if (!detectedFormat) {
+      setImportError(`Please select a supported file: ${SUPPORTED_FORMATS_LABEL}.`);
       return;
     }
 
@@ -171,26 +182,28 @@ export default function App() {
 
     try {
       const buffer = await file.arrayBuffer();
-      const parsed = await parsePdfFile(buffer, file.name, (current, total) => {
+      const parsed = await parseDocumentFile(buffer, file.name, file.type, (current, total) => {
         setImportProgress({ current, total, fileName: file.name });
       });
 
       if (parsed.pageCount === 0) {
-        throw new Error('This PDF contains no pages.');
+        throw new Error('This file contains no readable pages.');
       }
 
-      // Restore previous checkpoint if the user re-imports the same PDF
+      // Restore previous checkpoint if the user re-imports the same file
       const fingerprint = buildPdfFingerprint(parsed.title, parsed.pageCount, file.size);
       const priorProgress = findProgressByFingerprint(fingerprint);
 
-      const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const id = `${parsed.format}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const now = Date.now();
       const record: BookRecord = {
         id,
         title: parsed.title,
         author: parsed.author,
         source: 'pdf',
+        format: parsed.format,
         coverUrl: parsed.coverDataUrl || undefined,
+        coverTone: parsed.coverTone,
         pageCount: parsed.pageCount,
         currentPage: priorProgress
           ? Math.max(1, Math.min(parsed.pageCount, priorProgress.currentPage))
@@ -215,7 +228,7 @@ export default function App() {
 
       // Open the newly imported book immediately at its saved or starting position
       setActivePages(parsed.pages);
-      setActivePdfBuffer(buffer);
+      setActivePdfBuffer(parsed.format === 'pdf' ? buffer : null);
       setAutoPlayOnOpen(false);
       setActiveBook(record);
       setActiveBookId(record.id);
@@ -223,7 +236,7 @@ export default function App() {
       const msg =
         err instanceof Error && err.message
           ? err.message
-          : 'Could not read that PDF. Make sure it is not password-protected or corrupted.';
+          : 'Could not read that file. Make sure it is not password-protected, DRM-locked, or corrupted.';
       setImportError(msg);
     } finally {
       setIsImporting(false);
