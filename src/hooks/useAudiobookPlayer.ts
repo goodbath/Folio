@@ -4,12 +4,16 @@ import { findWordIndexAtProgress } from '../lib/textParser';
 import { getOfflineClip, saveOfflineClip } from '../lib/offlineAudioStore';
 import {
   DEFAULT_BUFFER_AHEAD_COUNT,
+  MAX_STREAM_SEGMENTS,
   abortableSleep,
   base64ToUint8Array,
+  buildStreamSegments,
   collectUpcomingSentences,
   fetchNeuralClipWithRetry,
 } from '../lib/ttsBuffer';
 import {
+  alignWordBoundaries,
+  createSilentMp3Bytes,
   findTimelineEntryAtMs,
   stitchMp3Segments,
   type StitchedInputSegment,
@@ -68,9 +72,35 @@ interface ActiveTrack {
   lastReportedWord: number;
 }
 
-const MEMORY_CACHE_LIMIT = 150;
-const MAX_STITCH_SEGMENTS = 24;
-const OFFLINE_STITCH_LOOKAHEAD = 14;
+interface StreamTimelineApiEntry {
+  pageNumber: number;
+  sentenceIndex: number;
+  startWordIndex: number;
+  startMs: number;
+  endMs: number;
+  wordBoundaries: WordBoundary[];
+}
+
+interface ActiveStreamState {
+  sessionId: string;
+  bookId: string;
+  voiceKey: string;
+  startPageNumber: number;
+  totalSegments: number;
+  done: boolean;
+  timeline: StitchedTimelineEntry[];
+  nextSince: number;
+  lastReportedPage: number;
+  lastReportedSentence: number;
+  lastReportedWord: number;
+  lastPollAt: number;
+}
+
+const MEMORY_CACHE_LIMIT = 260;
+const MAX_STITCH_SEGMENTS = 2000;
+const MAX_STITCH_BYTES = 80 * 1024 * 1024;
+const OFFLINE_STITCH_LOOKAHEAD = 2000;
+const MAX_SILENT_BRIDGE_CYCLES = 15;
 
 function makeCacheKey(voiceKey: string, text: string): string {
   return `${voiceKey}::${text}`;
@@ -162,6 +192,10 @@ export function useAudiobookPlayer({
   const audioCacheRef = useRef<Map<string, CachedAudioClip>>(new Map());
   const inflightRef = useRef<Map<string, Promise<CachedAudioClip>>>(new Map());
   const activeTrackRef = useRef<ActiveTrack | null>(null);
+  const nextPreparedTrackRef = useRef<ActiveTrack | null>(null);
+  const silentBridgeUrlRef = useRef<string | null>(null);
+  const silentBridgeCountRef = useRef(0);
+  const awaitingPosRef = useRef<{ pageNumber: number; sentenceIndex: number } | null>(null);
   const bufferAbortRef = useRef<AbortController | null>(null);
   const bufferRunningRef = useRef(false);
   const bufferAnchorRef = useRef<{
@@ -171,6 +205,10 @@ export function useAudiobookPlayer({
     voiceKey: string;
   } | null>(null);
   const bufferFailedKeysRef = useRef<Set<string>>(new Set());
+  const onClipCachedRef = useRef<(() => void) | null>(null);
+  const activeStreamRef = useRef<ActiveStreamState | null>(null);
+  const streamPollTimerRef = useRef<number | null>(null);
+  const streamPollInflightRef = useRef(false);
 
   const updateMediaSessionMetadata = useCallback((pageNumber: number) => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -234,20 +272,69 @@ export function useAudiobookPlayer({
     }
   }, []);
 
+  const revokePreparedNextTrack = useCallback(() => {
+    if (nextPreparedTrackRef.current) {
+      URL.revokeObjectURL(nextPreparedTrackRef.current.url);
+      nextPreparedTrackRef.current = null;
+    }
+  }, []);
+
+  const getSilentBridgeUrl = useCallback((): string => {
+    if (!silentBridgeUrlRef.current) {
+      silentBridgeUrlRef.current = bytesToBlobUrl(createSilentMp3Bytes(1200), 'audio/mpeg');
+    }
+    return silentBridgeUrlRef.current;
+  }, []);
+
   const detachAudioHandlers = useCallback(() => {
     if (audioElRef.current) {
       audioElRef.current.onended = null;
       audioElRef.current.onerror = null;
       audioElRef.current.ontimeupdate = null;
+      audioElRef.current.onplaying = null;
+      audioElRef.current.onwaiting = null;
     }
   }, []);
+
+  const stopStreamPolling = useCallback(() => {
+    if (streamPollTimerRef.current !== null) {
+      window.clearInterval(streamPollTimerRef.current);
+      streamPollTimerRef.current = null;
+    }
+    streamPollInflightRef.current = false;
+  }, []);
+
+  const stopActiveServerStream = useCallback(() => {
+    stopStreamPolling();
+    const existing = activeStreamRef.current;
+    activeStreamRef.current = null;
+    if (existing) {
+      const stopUrl = `/api/tts/stream-session/${existing.sessionId}/stop`;
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          navigator.sendBeacon(stopUrl);
+          return;
+        } catch {
+          // Fall through to fetch
+        }
+      }
+      void fetch(stopUrl, { method: 'POST', keepalive: true }).catch(() => {
+        // Non-fatal cleanup
+      });
+    }
+  }, [stopStreamPolling]);
 
   const stopAllAudio = useCallback(
     (options?: { preserveTrack?: boolean }) => {
       cancelVisualTimers();
+      awaitingPosRef.current = null;
+      silentBridgeCountRef.current = 0;
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
+      }
+      if (!options?.preserveTrack) {
+        stopActiveServerStream();
       }
       if (audioElRef.current) {
         if (!options?.preserveTrack) {
@@ -255,14 +342,22 @@ export function useAudiobookPlayer({
           audioElRef.current.pause();
           audioElRef.current.removeAttribute('src');
           revokeActiveTrack();
+          revokePreparedNextTrack();
         } else {
           audioElRef.current.pause();
         }
       } else if (!options?.preserveTrack) {
         revokeActiveTrack();
+        revokePreparedNextTrack();
       }
     },
-    [cancelVisualTimers, detachAudioHandlers, revokeActiveTrack]
+    [
+      cancelVisualTimers,
+      detachAudioHandlers,
+      revokeActiveTrack,
+      revokePreparedNextTrack,
+      stopActiveServerStream,
+    ]
   );
 
   const stopPreview = useCallback(() => {
@@ -311,9 +406,10 @@ export function useAudiobookPlayer({
 
   const clearMemoryAudioCache = useCallback(() => {
     cancelBufferPump();
+    revokePreparedNextTrack();
     bufferFailedKeysRef.current.clear();
     audioCacheRef.current.clear();
-  }, [cancelBufferPump]);
+  }, [cancelBufferPump, revokePreparedNextTrack]);
 
   const fetchNeuralAudioClip = useCallback(
     async (
@@ -441,6 +537,7 @@ export function useAudiobookPlayer({
             sentenceIndex: nextTarget.sentenceIndex,
           });
           bufferFailedKeysRef.current.delete(key);
+          onClipCachedRef.current?.();
           await abortableSleep(120, controller.signal);
         } catch (err: unknown) {
           if (err instanceof DOMException && err.name === 'AbortError') break;
@@ -532,10 +629,850 @@ export function useAudiobookPlayer({
     []
   );
 
+  // Synchronously stitches contiguous cached sentences starting at (pageNumber, sentenceIndex)
+  // into a ready-to-play continuous MP3 track so onended can swap with zero await gaps.
+  const buildStitchedTrackSync = useCallback(
+    (
+      pageNumber: number,
+      sentenceIndex: number,
+      startWordIndex: number,
+      voiceKey: string,
+      targetBookId: string
+    ): ActiveTrack | null => {
+      const page = pagesRef.current.find((pg) => pg.pageNumber === pageNumber);
+      if (!page || page.sentences.length === 0) return null;
+
+      const clampedIndex = Math.max(0, Math.min(page.sentences.length - 1, sentenceIndex));
+      const firstSentence = page.sentences[clampedIndex];
+      const { clampedWordIdx, spokenText, spokenWords } = getWordOffsetSlice(
+        firstSentence.words,
+        firstSentence.text,
+        startWordIndex
+      );
+      const firstCached = audioCacheRef.current.get(makeCacheKey(voiceKey, spokenText));
+      if (!firstCached) return null;
+
+      const segments: StitchedInputSegment[] = [
+        {
+          pageNumber,
+          sentenceIndex: clampedIndex,
+          startWordIndex: clampedWordIdx,
+          spokenWords,
+          wordBoundaries: firstCached.wordBoundaries,
+          audioBytes: firstCached.audioBytes,
+        },
+      ];
+
+      const allowCrossPage = autoAdvanceRef.current && sleepTimerRef.current !== 'page';
+      const upcoming = collectUpcomingSentences(
+        pagesRef.current,
+        pageNumber,
+        clampedIndex,
+        MAX_STITCH_SEGMENTS - 1,
+        allowCrossPage
+      );
+
+      let totalBytes = firstCached.audioBytes.byteLength;
+      for (const target of upcoming) {
+        if (sleepTimerRef.current === 'page' && target.pageNumber !== pageNumber) break;
+        const cached = audioCacheRef.current.get(makeCacheKey(voiceKey, target.text));
+        if (!cached) break;
+        if (totalBytes + cached.audioBytes.byteLength > MAX_STITCH_BYTES) break;
+        const targetPage = pagesRef.current.find((pg) => pg.pageNumber === target.pageNumber);
+        const targetSentence = targetPage?.sentences[target.sentenceIndex];
+        if (!targetSentence) break;
+        totalBytes += cached.audioBytes.byteLength;
+        segments.push({
+          pageNumber: target.pageNumber,
+          sentenceIndex: target.sentenceIndex,
+          startWordIndex: 0,
+          spokenWords: targetSentence.words,
+          wordBoundaries: cached.wordBoundaries,
+          audioBytes: cached.audioBytes,
+        });
+      }
+
+      const stitched = stitchMp3Segments(segments);
+      const trackUrl = bytesToBlobUrl(stitched.bytes, 'audio/mpeg');
+      return {
+        url: trackUrl,
+        voiceKey,
+        bookId: targetBookId,
+        startPageNumber: pageNumber,
+        totalDurationMs: stitched.totalDurationMs,
+        timeline: stitched.timeline,
+        lastReportedPage: pageNumber,
+        lastReportedSentence: clampedIndex,
+        lastReportedWord: clampedWordIdx,
+      };
+    },
+    []
+  );
+
+  // Pre-builds the next continuous track ahead of time while the current track plays
+  // so chapter-to-chapter handoff happens synchronously inside audio.onended.
+  const prepareNextTrackFor = useCallback(
+    (afterPage: number, afterSentence: number) => {
+      if (!isPlayingRef.current) return;
+      const nextPos = findNextPlayablePosition(afterPage, afterSentence);
+      if (!nextPos) {
+        revokePreparedNextTrack();
+        return;
+      }
+
+      const voiceKey = voiceRef.current.voiceKey;
+      const targetBookId = bookIdRef.current;
+      const existing = nextPreparedTrackRef.current;
+      const existingMatches =
+        existing &&
+        existing.bookId === targetBookId &&
+        existing.voiceKey === voiceKey &&
+        existing.timeline[0]?.pageNumber === nextPos.pageNumber &&
+        existing.timeline[0]?.sentenceIndex === nextPos.sentenceIndex;
+
+      // Skip rebuilding if we already have a large prepared track for this exact start position
+      if (existingMatches && existing.timeline.length >= Math.min(20, MAX_STITCH_SEGMENTS)) {
+        return;
+      }
+
+      // Check how many contiguous clips are ready before committing a rebuild
+      const firstPage = pagesRef.current.find((pg) => pg.pageNumber === nextPos.pageNumber);
+      const firstText = firstPage?.sentences[nextPos.sentenceIndex]?.text;
+      if (!firstText || !audioCacheRef.current.has(makeCacheKey(voiceKey, firstText))) {
+        return;
+      }
+
+      const allowCrossPage = autoAdvanceRef.current && sleepTimerRef.current !== 'page';
+      const upcoming = collectUpcomingSentences(
+        pagesRef.current,
+        nextPos.pageNumber,
+        nextPos.sentenceIndex,
+        MAX_STITCH_SEGMENTS - 1,
+        allowCrossPage
+      );
+      let readyCount = 1;
+      for (const t of upcoming) {
+        if (sleepTimerRef.current === 'page' && t.pageNumber !== nextPos.pageNumber) break;
+        if (!audioCacheRef.current.has(makeCacheKey(voiceKey, t.text))) break;
+        readyCount += 1;
+      }
+
+      if (existingMatches && existing.timeline.length >= readyCount) {
+        return;
+      }
+
+      const built = buildStitchedTrackSync(
+        nextPos.pageNumber,
+        nextPos.sentenceIndex,
+        0,
+        voiceKey,
+        targetBookId
+      );
+      if (built) {
+        revokePreparedNextTrack();
+        nextPreparedTrackRef.current = built;
+      }
+    },
+    [buildStitchedTrackSync, findNextPlayablePosition, revokePreparedNextTrack]
+  );
+
+  const attachTrackHandlersRef = useRef<
+    ((track: ActiveTrack, currentRun: number, oldUrlToRevoke?: string) => void) | null
+  >(null);
+
+  const playSilentKeepAliveBridge = useCallback(
+    (nextPos: { pageNumber: number; sentenceIndex: number }, currentRun: number, oldUrlToRevoke?: string) => {
+      const audio = getOrCreateAudioElement();
+      awaitingPosRef.current = nextPos;
+      pageNumRef.current = nextPos.pageNumber;
+      sentenceIdxRef.current = nextPos.sentenceIndex;
+      silentBridgeCountRef.current += 1;
+
+      if (oldUrlToRevoke) {
+        activeTrackRef.current = null;
+        window.setTimeout(() => {
+          URL.revokeObjectURL(oldUrlToRevoke);
+        }, 1200);
+      }
+
+      // Immediately start buffering the target sentence and sentences after it
+      prefetchUpcoming(nextPos.pageNumber, Math.max(-1, nextPos.sentenceIndex - 1), voiceRef.current);
+      const page = pagesRef.current.find((pg) => pg.pageNumber === nextPos.pageNumber);
+      const sentence = page?.sentences[nextPos.sentenceIndex];
+      if (sentence) {
+        void fetchNeuralAudioClip(voiceRef.current.voiceKey, sentence.text, undefined, {
+          pageNumber: nextPos.pageNumber,
+          sentenceIndex: nextPos.sentenceIndex,
+        })
+          .then(() => {
+            if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+            prepareNextTrackFor(nextPos.pageNumber, nextPos.sentenceIndex - 1);
+          })
+          .catch(() => {
+            // Next bridge cycle will retry cleanly
+          });
+      }
+
+      audio.ontimeupdate = null;
+      audio.onended = () => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        const waiting = awaitingPosRef.current;
+        if (!waiting) return;
+        const voiceKey = voiceRef.current.voiceKey;
+        const readyTrack =
+          (nextPreparedTrackRef.current &&
+          nextPreparedTrackRef.current.bookId === bookIdRef.current &&
+          nextPreparedTrackRef.current.voiceKey === voiceKey &&
+          nextPreparedTrackRef.current.timeline[0]?.pageNumber === waiting.pageNumber &&
+          nextPreparedTrackRef.current.timeline[0]?.sentenceIndex === waiting.sentenceIndex
+            ? nextPreparedTrackRef.current
+            : null) ??
+          buildStitchedTrackSync(waiting.pageNumber, waiting.sentenceIndex, 0, voiceKey, bookIdRef.current);
+
+        if (readyTrack) {
+          if (readyTrack === nextPreparedTrackRef.current) {
+            nextPreparedTrackRef.current = null;
+          }
+          awaitingPosRef.current = null;
+          silentBridgeCountRef.current = 0;
+          attachTrackHandlersRef.current?.(readyTrack, currentRun);
+          return;
+        }
+
+        if (
+          silentBridgeCountRef.current >= MAX_SILENT_BRIDGE_CYCLES ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false)
+        ) {
+          awaitingPosRef.current = null;
+          silentBridgeCountRef.current = 0;
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          setIsLoadingAudio(false);
+          updateMediaSessionPlaybackState('paused');
+          setAudioError(
+            "You're offline. Open Pages to download the next chapter for continuous locked-screen listening."
+          );
+          return;
+        }
+
+        playSilentKeepAliveBridge(waiting, currentRun);
+      };
+      audio.onerror = () => {
+        if (runIdRef.current !== currentRun) return;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        updateMediaSessionPlaybackState('paused');
+      };
+
+      audio.src = getSilentBridgeUrl();
+      audio.playbackRate = 1.0;
+      void audio.play().catch(() => {
+        if (runIdRef.current !== currentRun) return;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        updateMediaSessionPlaybackState('paused');
+      });
+    },
+    [
+      buildStitchedTrackSync,
+      fetchNeuralAudioClip,
+      getOrCreateAudioElement,
+      getSilentBridgeUrl,
+      prefetchUpcoming,
+      prepareNextTrackFor,
+      updateMediaSessionPlaybackState,
+    ]
+  );
+
+  const attachTrackToAudio = useCallback(
+    (track: ActiveTrack, currentRun: number, oldUrlToRevoke?: string) => {
+      const prevPageNum = pageNumRef.current;
+      activeTrackRef.current = track;
+      const firstEntry = track.timeline[0];
+      const lastEntry = track.timeline[track.timeline.length - 1];
+      const currentVoice = voiceRef.current;
+
+      pageNumRef.current = firstEntry.pageNumber;
+      sentenceIdxRef.current = firstEntry.sentenceIndex;
+      setActiveSentenceIndex(firstEntry.sentenceIndex);
+      setActiveWordIndex(firstEntry.startWordIndex);
+      setIsLoadingAudio(false);
+      onPositionChangeRef.current(firstEntry.pageNumber, firstEntry.sentenceIndex);
+      if (firstEntry.pageNumber !== prevPageNum) {
+        onChangePageRef.current(firstEntry.pageNumber, 'forward');
+      }
+      updateMediaSessionMetadata(firstEntry.pageNumber);
+
+      // Keep rolling buffer moving past the END of this continuous track so the next
+      // chapter track is pre-stitched well before this track finishes.
+      prefetchUpcoming(lastEntry.pageNumber, lastEntry.sentenceIndex, currentVoice);
+      void warmUpcomingOfflineClips(lastEntry.pageNumber, lastEntry.sentenceIndex, currentVoice.voiceKey).then(() => {
+        if (runIdRef.current === currentRun && isPlayingRef.current) {
+          prepareNextTrackFor(lastEntry.pageNumber, lastEntry.sentenceIndex);
+        }
+      });
+
+      const audio = getOrCreateAudioElement();
+      audio.src = track.url;
+      audio.playbackRate = rateRef.current;
+      audio.preservesPitch = true;
+
+      if (oldUrlToRevoke) {
+        window.setTimeout(() => {
+          URL.revokeObjectURL(oldUrlToRevoke);
+        }, 1200);
+      }
+
+      const syncFromCurrentTime = (fromRaf: boolean) => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        const nowMs = audio.currentTime * 1000;
+        const entry = findTimelineEntryAtMs(track.timeline, nowMs);
+        if (!entry) return;
+
+        if (sleepTimerRef.current === 'page' && entry.pageNumber !== track.startPageNumber) {
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          setActiveWordIndex(-1);
+          setSleepTimerState('off');
+          setSleepRemainingSeconds(null);
+          audio.pause();
+          updateMediaSessionPlaybackState('paused');
+          return;
+        }
+
+        if (
+          entry.pageNumber !== track.lastReportedPage ||
+          entry.sentenceIndex !== track.lastReportedSentence
+        ) {
+          const pageChanged = entry.pageNumber !== track.lastReportedPage;
+          const direction = entry.pageNumber >= track.lastReportedPage ? 'forward' : 'back';
+          track.lastReportedPage = entry.pageNumber;
+          track.lastReportedSentence = entry.sentenceIndex;
+          sentenceIdxRef.current = entry.sentenceIndex;
+          pageNumRef.current = entry.pageNumber;
+          setActiveSentenceIndex(entry.sentenceIndex);
+          onPositionChangeRef.current(entry.pageNumber, entry.sentenceIndex);
+          if (pageChanged) {
+            onChangePageRef.current(entry.pageNumber, direction);
+            updateMediaSessionMetadata(entry.pageNumber);
+          }
+          // Continuously keep next track prepared and buffer advancing while locked
+          prefetchUpcoming(lastEntry.pageNumber, lastEntry.sentenceIndex, currentVoice);
+          prepareNextTrackFor(lastEntry.pageNumber, lastEntry.sentenceIndex);
+        }
+
+        if (entry.alignedBoundaries.length > 0) {
+          const syncMs = nowMs + 35;
+          let matchedWord = entry.alignedBoundaries[0].wordIndex;
+          for (let i = 0; i < entry.alignedBoundaries.length; i++) {
+            if (entry.alignedBoundaries[i].offsetMs <= syncMs) {
+              matchedWord = entry.alignedBoundaries[i].wordIndex;
+            } else {
+              break;
+            }
+          }
+          const nextWordIdx = entry.startWordIndex + matchedWord;
+          if (nextWordIdx !== track.lastReportedWord) {
+            track.lastReportedWord = nextWordIdx;
+            setActiveWordIndex(nextWordIdx);
+          }
+        } else {
+          const segDuration = Math.max(1, entry.endMs - entry.startMs);
+          const progress = Math.max(0, Math.min(0.999, (nowMs - entry.startMs) / segDuration));
+          const nextWordIdx =
+            entry.startWordIndex + findWordIndexAtProgress(entry.spokenWords, progress);
+          if (nextWordIdx !== track.lastReportedWord) {
+            track.lastReportedWord = nextWordIdx;
+            setActiveWordIndex(nextWordIdx);
+          }
+        }
+
+        if (!fromRaf) {
+          updateMediaSessionPosition(audio);
+        }
+      };
+
+      const tickHighlight = () => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        syncFromCurrentTime(true);
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          rafRef.current = requestAnimationFrame(tickHighlight);
+        } else {
+          rafRef.current = null;
+        }
+      };
+
+      // Native timeupdate keeps firing on locked iOS/Android screens even when rAF is paused
+      audio.ontimeupdate = () => {
+        syncFromCurrentTime(false);
+      };
+
+      // CRITICAL FOR iOS LOCK-SCREEN PLAYBACK:
+      // Swap to the next pre-stitched continuous track SYNCHRONOUSLY inside onended
+      // with ZERO async/await gaps so Safari never suspends the audio session!
+      audio.onended = () => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        cancelVisualTimers();
+
+        if (sleepTimerRef.current === 'page' && lastEntry.pageNumber === track.startPageNumber) {
+          const pageEndCheck = pagesRef.current.find((pg) => pg.pageNumber === lastEntry.pageNumber);
+          if (!pageEndCheck || lastEntry.sentenceIndex >= pageEndCheck.sentences.length - 1) {
+            isPlayingRef.current = false;
+            setIsPlaying(false);
+            setActiveWordIndex(-1);
+            setSleepTimerState('off');
+            setSleepRemainingSeconds(null);
+            updateMediaSessionPlaybackState('none');
+            return;
+          }
+        }
+
+        const nextPos = findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex);
+        if (!nextPos) {
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          setActiveWordIndex(-1);
+          updateMediaSessionPlaybackState('none');
+          return;
+        }
+
+        const voiceKey = voiceRef.current.voiceKey;
+        const targetBookId = bookIdRef.current;
+        const prepared = nextPreparedTrackRef.current;
+        const preparedMatches =
+          prepared &&
+          prepared.bookId === targetBookId &&
+          prepared.voiceKey === voiceKey &&
+          prepared.timeline[0]?.pageNumber === nextPos.pageNumber &&
+          prepared.timeline[0]?.sentenceIndex === nextPos.sentenceIndex;
+
+        const nextTrack = preparedMatches
+          ? prepared
+          : buildStitchedTrackSync(nextPos.pageNumber, nextPos.sentenceIndex, 0, voiceKey, targetBookId);
+
+        if (nextTrack) {
+          if (preparedMatches) {
+            nextPreparedTrackRef.current = null;
+          }
+          const prevUrl = track.url;
+          attachTrackToAudio(nextTrack, currentRun, prevUrl);
+          return;
+        }
+
+        // Next clip isn't finished downloading yet: play a short silent MP3 bridge
+        // synchronously to keep iOS Safari's lock-screen audio session alive while buffering!
+        playSilentKeepAliveBridge(nextPos, currentRun, track.url);
+      };
+
+      audio.onerror = () => {
+        if (runIdRef.current !== currentRun) return;
+        cancelVisualTimers();
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        updateMediaSessionPlaybackState('paused');
+        setAudioError('Could not play this audio clip. Tap Play to try again.');
+      };
+
+      const playPromise = audio.play();
+      if (playPromise) {
+        playPromise
+          .then(() => {
+            if (runIdRef.current === currentRun && isPlayingRef.current) {
+              updateMediaSessionPlaybackState('playing');
+              updateMediaSessionPosition(audio);
+              if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+                rafRef.current = requestAnimationFrame(tickHighlight);
+              }
+            }
+          })
+          .catch((err: unknown) => {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            if (runIdRef.current !== currentRun) return;
+            isPlayingRef.current = false;
+            setIsPlaying(false);
+            updateMediaSessionPlaybackState('paused');
+            setAudioError('Tap Play to resume audio playback.');
+          });
+      }
+    },
+    [
+      buildStitchedTrackSync,
+      cancelVisualTimers,
+      findNextPlayablePosition,
+      getOrCreateAudioElement,
+      playSilentKeepAliveBridge,
+      prefetchUpcoming,
+      prepareNextTrackFor,
+      updateMediaSessionMetadata,
+      updateMediaSessionPlaybackState,
+      updateMediaSessionPosition,
+      warmUpcomingOfflineClips,
+    ]
+  );
+
+  attachTrackHandlersRef.current = attachTrackToAudio;
+
+  // Refresh the pre-stitched next track immediately whenever the rolling buffer caches a clip
+  // (avoids relying solely on setInterval, which iOS can throttle while locked).
+  onClipCachedRef.current = () => {
+    if (!isPlayingRef.current) return;
+    if (awaitingPosRef.current) {
+      prepareNextTrackFor(awaitingPosRef.current.pageNumber, awaitingPosRef.current.sentenceIndex - 1);
+      return;
+    }
+    const track = activeTrackRef.current;
+    if (!track || track.timeline.length === 0) return;
+    const lastEntry = track.timeline[track.timeline.length - 1];
+    prepareNextTrackFor(lastEntry.pageNumber, lastEntry.sentenceIndex);
+  };
+
+  // Backup refresh interval for the pre-stitched next track
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (!isPlayingRef.current) return;
+      const track = activeTrackRef.current;
+      if (!track || track.timeline.length === 0) return;
+      const lastEntry = track.timeline[track.timeline.length - 1];
+      prepareNextTrackFor(lastEntry.pageNumber, lastEntry.sentenceIndex);
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, [prepareNextTrackFor]);
+
+  const pollStreamTimeline = useCallback(async (stream: ActiveStreamState) => {
+    if (streamPollInflightRef.current || stream.done) return;
+    if (activeStreamRef.current !== stream) return;
+    streamPollInflightRef.current = true;
+    stream.lastPollAt = Date.now();
+    try {
+      const response = await fetch(
+        `/api/tts/stream/${stream.sessionId}/timeline?since=${stream.nextSince}`,
+        { cache: 'no-store' }
+      );
+      if (!response.ok || activeStreamRef.current !== stream) return;
+      const payload = (await response.json()) as {
+        done?: boolean;
+        totalSegments?: number;
+        nextIndex?: number;
+        entries?: StreamTimelineApiEntry[];
+      };
+      if (activeStreamRef.current !== stream) return;
+      if (Array.isArray(payload.entries) && payload.entries.length > 0) {
+        for (const item of payload.entries) {
+          const pg = pagesRef.current.find((p) => p.pageNumber === item.pageNumber);
+          const sent = pg?.sentences[item.sentenceIndex];
+          const spokenWords = sent
+            ? getWordOffsetSlice(sent.words, sent.text, item.startWordIndex).spokenWords
+            : [];
+          const alignedLocal = alignWordBoundaries(spokenWords, item.wordBoundaries ?? []);
+          stream.timeline.push({
+            pageNumber: item.pageNumber,
+            sentenceIndex: item.sentenceIndex,
+            startWordIndex: item.startWordIndex,
+            startMs: item.startMs,
+            endMs: item.endMs,
+            spokenWords,
+            alignedBoundaries: alignedLocal.map((w) => ({
+              offsetMs: item.startMs + w.offsetMs,
+              wordIndex: w.wordIndex,
+            })),
+          });
+        }
+        stream.nextSince =
+          typeof payload.nextIndex === 'number' ? payload.nextIndex : stream.timeline.length;
+      }
+      if (payload.done) {
+        stream.done = true;
+        stopStreamPolling();
+      }
+    } catch {
+      // Non-fatal: audio stream keeps playing uninterrupted in AVPlayer
+    } finally {
+      streamPollInflightRef.current = false;
+    }
+  }, [stopStreamPolling]);
+
+  const startServerStream = useCallback(
+    async (
+      pageNumber: number,
+      sentenceIndex: number,
+      startWordIndex: number,
+      currentRun: number,
+      signal: AbortSignal
+    ): Promise<boolean> => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return false;
+      }
+      const allowCrossPage = autoAdvanceRef.current && sleepTimerRef.current !== 'page';
+      const segments = buildStreamSegments(
+        pagesRef.current,
+        pageNumber,
+        sentenceIndex,
+        startWordIndex,
+        allowCrossPage,
+        MAX_STREAM_SEGMENTS
+      );
+      if (segments.length === 0) return false;
+
+      const currentVoice = voiceRef.current;
+      let sessionId = '';
+      let totalSegments = segments.length;
+
+      try {
+        const response = await fetch('/api/tts/stream-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ voice: currentVoice.voiceKey, segments }),
+          signal,
+        });
+        if (!response.ok) return false;
+        const payload = (await response.json()) as {
+          sessionId?: string;
+          totalSegments?: number;
+        };
+        if (!payload.sessionId) return false;
+        sessionId = payload.sessionId;
+        totalSegments = payload.totalSegments ?? segments.length;
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        return false;
+      }
+
+      if (runIdRef.current !== currentRun || !isPlayingRef.current) {
+        void fetch(`/api/tts/stream-session/${sessionId}/stop`, { method: 'POST' }).catch(() => {});
+        return true;
+      }
+
+      stopActiveServerStream();
+      revokeActiveTrack();
+      revokePreparedNextTrack();
+      cancelBufferPump();
+
+      const stream: ActiveStreamState = {
+        sessionId,
+        bookId: bookIdRef.current,
+        voiceKey: currentVoice.voiceKey,
+        startPageNumber: pageNumber,
+        totalSegments,
+        done: false,
+        timeline: [],
+        nextSince: 0,
+        lastReportedPage: pageNumber,
+        lastReportedSentence: sentenceIndex,
+        lastReportedWord: startWordIndex,
+        lastPollAt: 0,
+      };
+      activeStreamRef.current = stream;
+
+      const audio = getOrCreateAudioElement();
+      audio.src = `/api/tts/stream/${sessionId}`;
+      audio.playbackRate = rateRef.current;
+      audio.preservesPitch = true;
+
+      const syncStreamFromCurrentTime = (fromRaf: boolean) => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        if (activeStreamRef.current !== stream) return;
+        if (!stream.done && Date.now() - stream.lastPollAt > (fromRaf ? 900 : 1800)) {
+          void pollStreamTimeline(stream);
+        }
+        const nowMs = audio.currentTime * 1000;
+        const entry = findTimelineEntryAtMs(stream.timeline, nowMs);
+        if (!entry) return;
+
+        if (sleepTimerRef.current === 'page' && entry.pageNumber !== stream.startPageNumber) {
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          setActiveWordIndex(-1);
+          setSleepTimerState('off');
+          setSleepRemainingSeconds(null);
+          audio.pause();
+          updateMediaSessionPlaybackState('paused');
+          return;
+        }
+
+        if (
+          entry.pageNumber !== stream.lastReportedPage ||
+          entry.sentenceIndex !== stream.lastReportedSentence
+        ) {
+          const pageChanged = entry.pageNumber !== stream.lastReportedPage;
+          const direction = entry.pageNumber >= stream.lastReportedPage ? 'forward' : 'back';
+          stream.lastReportedPage = entry.pageNumber;
+          stream.lastReportedSentence = entry.sentenceIndex;
+          pageNumRef.current = entry.pageNumber;
+          sentenceIdxRef.current = entry.sentenceIndex;
+          setActiveSentenceIndex(entry.sentenceIndex);
+          onPositionChangeRef.current(entry.pageNumber, entry.sentenceIndex);
+          if (pageChanged) {
+            onChangePageRef.current(entry.pageNumber, direction);
+            updateMediaSessionMetadata(entry.pageNumber);
+          }
+        }
+
+        if (entry.alignedBoundaries.length > 0) {
+          const syncMs = nowMs + 35;
+          let matchedWord = entry.alignedBoundaries[0].wordIndex;
+          for (let i = 0; i < entry.alignedBoundaries.length; i++) {
+            if (entry.alignedBoundaries[i].offsetMs <= syncMs) {
+              matchedWord = entry.alignedBoundaries[i].wordIndex;
+            } else {
+              break;
+            }
+          }
+          const nextWordIdx = entry.startWordIndex + matchedWord;
+          if (nextWordIdx !== stream.lastReportedWord) {
+            stream.lastReportedWord = nextWordIdx;
+            setActiveWordIndex(nextWordIdx);
+          }
+        } else {
+          const segDuration = Math.max(1, entry.endMs - entry.startMs);
+          const progress = Math.max(0, Math.min(0.999, (nowMs - entry.startMs) / segDuration));
+          const nextWordIdx =
+            entry.startWordIndex + findWordIndexAtProgress(entry.spokenWords, progress);
+          if (nextWordIdx !== stream.lastReportedWord) {
+            stream.lastReportedWord = nextWordIdx;
+            setActiveWordIndex(nextWordIdx);
+          }
+        }
+
+        if (!fromRaf) {
+          updateMediaSessionPosition(audio);
+        }
+      };
+
+      const tickStreamHighlight = () => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        if (activeStreamRef.current !== stream) return;
+        syncStreamFromCurrentTime(true);
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          rafRef.current = requestAnimationFrame(tickStreamHighlight);
+        } else {
+          rafRef.current = null;
+        }
+      };
+
+      audio.ontimeupdate = () => {
+        syncStreamFromCurrentTime(false);
+      };
+
+      audio.onplaying = () => {
+        if (runIdRef.current !== currentRun || activeStreamRef.current !== stream) return;
+        setIsLoadingAudio(false);
+        updateMediaSessionPlaybackState('playing');
+        void pollStreamTimeline(stream);
+      };
+
+      audio.onwaiting = () => {
+        if (runIdRef.current !== currentRun || activeStreamRef.current !== stream) return;
+        setIsLoadingAudio(true);
+      };
+
+      audio.onended = () => {
+        if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+        if (activeStreamRef.current !== stream) return;
+        cancelVisualTimers();
+
+        const lastEntry = stream.timeline[stream.timeline.length - 1];
+        const resumeFrom = lastEntry
+          ? findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex)
+          : findNextPlayablePosition(pageNumRef.current, sentenceIdxRef.current);
+
+        // If we hit a batch cap (1,500 sentences) or the stream disconnected early mid-book,
+        // seamlessly open the next continuous stream session so playback keeps going forever!
+        if (resumeFrom && sleepTimerRef.current !== 'page') {
+          stopActiveServerStream();
+          const controller = new AbortController();
+          abortRef.current = controller;
+          void startServerStream(
+            resumeFrom.pageNumber,
+            resumeFrom.sentenceIndex,
+            0,
+            currentRun,
+            controller.signal
+          ).then((started) => {
+            if (!started && runIdRef.current === currentRun && isPlayingRef.current) {
+              playSilentKeepAliveBridge(resumeFrom, currentRun);
+            }
+          });
+          return;
+        }
+
+        stopActiveServerStream();
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        setIsLoadingAudio(false);
+        setActiveWordIndex(-1);
+        updateMediaSessionPlaybackState('none');
+      };
+
+      audio.onerror = () => {
+        if (runIdRef.current !== currentRun || activeStreamRef.current !== stream) return;
+        cancelVisualTimers();
+        const lastEntry = stream.timeline[stream.timeline.length - 1];
+        const retryPos = lastEntry
+          ? findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex)
+          : { pageNumber: pageNumRef.current, sentenceIndex: sentenceIdxRef.current };
+        stopActiveServerStream();
+        if (retryPos && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+          playSilentKeepAliveBridge(retryPos, currentRun);
+          return;
+        }
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        setIsLoadingAudio(false);
+        updateMediaSessionPlaybackState('paused');
+        setAudioError('Could not play this audio stream. Tap Play to try again.');
+      };
+
+      stopStreamPolling();
+      streamPollTimerRef.current = window.setInterval(() => {
+        if (activeStreamRef.current === stream && !stream.done) {
+          void pollStreamTimeline(stream);
+        }
+      }, 950);
+
+      void pollStreamTimeline(stream);
+
+      try {
+        await audio.play();
+        if (runIdRef.current === currentRun && isPlayingRef.current && activeStreamRef.current === stream) {
+          setIsLoadingAudio(false);
+          updateMediaSessionPlaybackState('playing');
+          updateMediaSessionPosition(audio);
+          if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+            rafRef.current = requestAnimationFrame(tickStreamHighlight);
+          }
+        }
+        return true;
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return true;
+        stopActiveServerStream();
+        return false;
+      }
+    },
+    [
+      cancelBufferPump,
+      cancelVisualTimers,
+      findNextPlayablePosition,
+      getOrCreateAudioElement,
+      playSilentKeepAliveBridge,
+      pollStreamTimeline,
+      revokeActiveTrack,
+      revokePreparedNextTrack,
+      stopActiveServerStream,
+      stopStreamPolling,
+      updateMediaSessionMetadata,
+      updateMediaSessionPlaybackState,
+      updateMediaSessionPosition,
+    ]
+  );
+
   const startTrackAt = useCallback(
     async (pageNumber: number, sentenceIndex: number, startWordIndex = 0) => {
       const currentRun = ++runIdRef.current;
       cancelVisualTimers();
+      awaitingPosRef.current = null;
+      silentBridgeCountRef.current = 0;
+      stopActiveServerStream();
+      revokePreparedNextTrack();
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
@@ -563,7 +1500,7 @@ export function useAudiobookPlayer({
 
       const clampedIndex = Math.max(0, Math.min(page.sentences.length - 1, sentenceIndex));
       const sentence = page.sentences[clampedIndex];
-      const { clampedWordIdx, spokenText, spokenWords } = getWordOffsetSlice(
+      const { clampedWordIdx, spokenText } = getWordOffsetSlice(
         sentence.words,
         sentence.text,
         startWordIndex
@@ -576,232 +1513,61 @@ export function useAudiobookPlayer({
       onPositionChangeRef.current(pageNumber, clampedIndex);
       updateMediaSessionMetadata(pageNumber);
 
-      const currentVoice = voiceRef.current;
       const controller = new AbortController();
       abortRef.current = controller;
+      setIsLoadingAudio(true);
+
+      // Prefer a single continuous whole-book HTTP audio/mpeg stream when online
+      // so iOS/Android locked-screen playback runs uninterrupted chapter after chapter.
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        try {
+          const streamStarted = await startServerStream(
+            pageNumber,
+            clampedIndex,
+            clampedWordIdx,
+            currentRun,
+            controller.signal
+          );
+          if (streamStarted || runIdRef.current !== currentRun || !isPlayingRef.current) {
+            return;
+          }
+        } catch (err: unknown) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          // Fall through cleanly to offline/stitched playback
+        }
+      }
+
+      const currentVoice = voiceRef.current;
       const firstKey = makeCacheKey(currentVoice.voiceKey, spokenText);
       setIsLoadingAudio(!audioCacheRef.current.has(firstKey));
 
       try {
-        const firstClip = await fetchNeuralAudioClip(
+        await fetchNeuralAudioClip(
           currentVoice.voiceKey,
           spokenText,
           controller.signal,
           clampedWordIdx === 0 ? { pageNumber, sentenceIndex: clampedIndex } : undefined
         );
-
         if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
 
-        // Pull already-saved offline clips into memory so we stitch a long continuous track
+        // Pull already-saved offline clips into memory so we stitch a huge continuous track immediately
         await warmUpcomingOfflineClips(pageNumber, clampedIndex, currentVoice.voiceKey);
         if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
 
-        setIsLoadingAudio(false);
-
-        const segments: StitchedInputSegment[] = [
-          {
-            pageNumber,
-            sentenceIndex: clampedIndex,
-            startWordIndex: clampedWordIdx,
-            spokenWords,
-            wordBoundaries: firstClip.wordBoundaries,
-            audioBytes: firstClip.audioBytes,
-          },
-        ];
-
-        // Gather all contiguous cached upcoming sentences into ONE continuous MP3 track
-        const allowCrossPage = autoAdvanceRef.current && sleepTimerRef.current !== 'page';
-        const upcoming = collectUpcomingSentences(
-          pagesRef.current,
+        const track = buildStitchedTrackSync(
           pageNumber,
           clampedIndex,
-          MAX_STITCH_SEGMENTS - 1,
-          allowCrossPage
+          clampedWordIdx,
+          currentVoice.voiceKey,
+          bookIdRef.current
         );
-        for (const target of upcoming) {
-          if (sleepTimerRef.current === 'page' && target.pageNumber !== pageNumber) break;
-          const cached = audioCacheRef.current.get(makeCacheKey(currentVoice.voiceKey, target.text));
-          if (!cached) break;
-          const targetPage = pagesRef.current.find((pg) => pg.pageNumber === target.pageNumber);
-          const targetSentence = targetPage?.sentences[target.sentenceIndex];
-          if (!targetSentence) break;
-          segments.push({
-            pageNumber: target.pageNumber,
-            sentenceIndex: target.sentenceIndex,
-            startWordIndex: 0,
-            spokenWords: targetSentence.words,
-            wordBoundaries: cached.wordBoundaries,
-            audioBytes: cached.audioBytes,
-          });
+        if (!track) {
+          throw new Error('Could not prepare audio for this page.');
         }
 
-        const stitched = stitchMp3Segments(segments);
-        const trackUrl = bytesToBlobUrl(stitched.bytes, 'audio/mpeg');
-        revokeActiveTrack();
-
-        const track: ActiveTrack = {
-          url: trackUrl,
-          voiceKey: currentVoice.voiceKey,
-          bookId: bookIdRef.current,
-          startPageNumber: pageNumber,
-          totalDurationMs: stitched.totalDurationMs,
-          timeline: stitched.timeline,
-          lastReportedPage: pageNumber,
-          lastReportedSentence: clampedIndex,
-          lastReportedWord: clampedWordIdx,
-        };
-        activeTrackRef.current = track;
-
-        // Kick off rolling buffer ahead of the END of the stitched track
-        const lastEntry = stitched.timeline[stitched.timeline.length - 1];
-        prefetchUpcoming(lastEntry.pageNumber, lastEntry.sentenceIndex, currentVoice);
-
-        const audio = getOrCreateAudioElement();
-        audio.src = trackUrl;
-        audio.playbackRate = rateRef.current;
-        audio.preservesPitch = true;
-
-        const syncFromCurrentTime = (fromRaf: boolean) => {
-          if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
-          const nowMs = audio.currentTime * 1000;
-          const entry = findTimelineEntryAtMs(track.timeline, nowMs);
-          if (!entry) return;
-
-          if (
-            sleepTimerRef.current === 'page' &&
-            entry.pageNumber !== track.startPageNumber
-          ) {
-            isPlayingRef.current = false;
-            setIsPlaying(false);
-            setActiveWordIndex(-1);
-            setSleepTimerState('off');
-            setSleepRemainingSeconds(null);
-            audio.pause();
-            updateMediaSessionPlaybackState('paused');
-            return;
-          }
-
-          if (
-            entry.pageNumber !== track.lastReportedPage ||
-            entry.sentenceIndex !== track.lastReportedSentence
-          ) {
-            const pageChanged = entry.pageNumber !== track.lastReportedPage;
-            const direction = entry.pageNumber >= track.lastReportedPage ? 'forward' : 'back';
-            track.lastReportedPage = entry.pageNumber;
-            track.lastReportedSentence = entry.sentenceIndex;
-            sentenceIdxRef.current = entry.sentenceIndex;
-            pageNumRef.current = entry.pageNumber;
-            setActiveSentenceIndex(entry.sentenceIndex);
-            onPositionChangeRef.current(entry.pageNumber, entry.sentenceIndex);
-            if (pageChanged) {
-              onChangePageRef.current(entry.pageNumber, direction);
-              updateMediaSessionMetadata(entry.pageNumber);
-            }
-            // Keep rolling buffer ahead of the current listening position
-            prefetchUpcoming(lastEntry.pageNumber, lastEntry.sentenceIndex, currentVoice);
-          }
-
-          // Update highlighted word (high-frequency in foreground; harmless on timeupdate)
-          if (entry.alignedBoundaries.length > 0) {
-            const syncMs = nowMs + 35;
-            let matchedWord = entry.alignedBoundaries[0].wordIndex;
-            for (let i = 0; i < entry.alignedBoundaries.length; i++) {
-              if (entry.alignedBoundaries[i].offsetMs <= syncMs) {
-                matchedWord = entry.alignedBoundaries[i].wordIndex;
-              } else {
-                break;
-              }
-            }
-            const nextWordIdx = entry.startWordIndex + matchedWord;
-            if (nextWordIdx !== track.lastReportedWord) {
-              track.lastReportedWord = nextWordIdx;
-              setActiveWordIndex(nextWordIdx);
-            }
-          } else {
-            const segDuration = Math.max(1, entry.endMs - entry.startMs);
-            const progress = Math.max(0, Math.min(0.999, (nowMs - entry.startMs) / segDuration));
-            const nextWordIdx =
-              entry.startWordIndex + findWordIndexAtProgress(entry.spokenWords, progress);
-            if (nextWordIdx !== track.lastReportedWord) {
-              track.lastReportedWord = nextWordIdx;
-              setActiveWordIndex(nextWordIdx);
-            }
-          }
-
-          if (!fromRaf) {
-            updateMediaSessionPosition(audio);
-          }
-        };
-
-        const tickHighlight = () => {
-          if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
-          syncFromCurrentTime(true);
-          if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-            rafRef.current = requestAnimationFrame(tickHighlight);
-          } else {
-            rafRef.current = null;
-          }
-        };
-
-        // Native timeupdate keeps firing on locked iOS/Android screens even when rAF is paused
-        audio.ontimeupdate = () => {
-          syncFromCurrentTime(false);
-        };
-
-        audio.onended = () => {
-          if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
-          cancelVisualTimers();
-          if (
-            sleepTimerRef.current === 'page' &&
-            lastEntry.pageNumber === track.startPageNumber
-          ) {
-            const pageEndCheck = pagesRef.current.find(
-              (pg) => pg.pageNumber === lastEntry.pageNumber
-            );
-            if (!pageEndCheck || lastEntry.sentenceIndex >= pageEndCheck.sentences.length - 1) {
-              isPlayingRef.current = false;
-              setIsPlaying(false);
-              setActiveWordIndex(-1);
-              setSleepTimerState('off');
-              setSleepRemainingSeconds(null);
-              updateMediaSessionPlaybackState('none');
-              return;
-            }
-          }
-
-          const nextPos = findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex);
-          if (!nextPos) {
-            isPlayingRef.current = false;
-            setIsPlaying(false);
-            setActiveWordIndex(-1);
-            updateMediaSessionPlaybackState('none');
-            return;
-          }
-
-          if (nextPos.pageNumber !== pageNumRef.current) {
-            onChangePageRef.current(nextPos.pageNumber, 'forward');
-          }
-          // Immediate handoff (no setTimeout) keeps iOS Safari background audio alive
-          void startTrackAt(nextPos.pageNumber, nextPos.sentenceIndex, 0);
-        };
-
-        audio.onerror = () => {
-          if (runIdRef.current !== currentRun) return;
-          cancelVisualTimers();
-          isPlayingRef.current = false;
-          setIsPlaying(false);
-          updateMediaSessionPlaybackState('paused');
-          setAudioError('Could not play this audio clip. Tap Play to try again.');
-        };
-
-        await audio.play();
-        if (runIdRef.current === currentRun && isPlayingRef.current) {
-          updateMediaSessionPlaybackState('playing');
-          updateMediaSessionPosition(audio);
-          if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-            rafRef.current = requestAnimationFrame(tickHighlight);
-          }
-        }
+        const prevUrl = activeTrackRef.current?.url;
+        activeTrackRef.current = null;
+        attachTrackToAudio(track, currentRun, prevUrl);
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         if (runIdRef.current !== currentRun) return;
@@ -817,16 +1583,16 @@ export function useAudiobookPlayer({
       }
     },
     [
+      attachTrackToAudio,
+      buildStitchedTrackSync,
       cancelVisualTimers,
       detachAudioHandlers,
       fetchNeuralAudioClip,
-      findNextPlayablePosition,
-      getOrCreateAudioElement,
-      prefetchUpcoming,
-      revokeActiveTrack,
+      revokePreparedNextTrack,
+      startServerStream,
+      stopActiveServerStream,
       updateMediaSessionMetadata,
       updateMediaSessionPlaybackState,
-      updateMediaSessionPosition,
       warmUpcomingOfflineClips,
     ]
   );
@@ -836,8 +1602,13 @@ export function useAudiobookPlayer({
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && isPlayingRef.current && audioElRef.current) {
         const audio = audioElRef.current;
+        const stream = activeStreamRef.current;
         const track = activeTrackRef.current;
-        if (!track) return;
+        if (stream) {
+          void pollStreamTimeline(stream);
+        }
+        const timelineSource = stream ? stream.timeline : track?.timeline;
+        if (!timelineSource) return;
         const currentRun = runIdRef.current;
         cancelVisualTimers();
         const resumeRaf = () => {
@@ -846,8 +1617,12 @@ export function useAudiobookPlayer({
             rafRef.current = null;
             return;
           }
+          const activeTimeline = activeStreamRef.current
+            ? activeStreamRef.current.timeline
+            : activeTrackRef.current?.timeline;
+          if (!activeTimeline) return;
           const nowMs = audio.currentTime * 1000;
-          const entry = findTimelineEntryAtMs(track.timeline, nowMs);
+          const entry = findTimelineEntryAtMs(activeTimeline, nowMs);
           if (entry && entry.alignedBoundaries.length > 0) {
             const syncMs = nowMs + 35;
             let matchedWord = entry.alignedBoundaries[0].wordIndex;
@@ -859,8 +1634,9 @@ export function useAudiobookPlayer({
               }
             }
             const nextWordIdx = entry.startWordIndex + matchedWord;
-            if (nextWordIdx !== track.lastReportedWord) {
-              track.lastReportedWord = nextWordIdx;
+            const targetState = activeStreamRef.current ?? activeTrackRef.current;
+            if (targetState && nextWordIdx !== targetState.lastReportedWord) {
+              targetState.lastReportedWord = nextWordIdx;
               setActiveWordIndex(nextWordIdx);
             }
           }
@@ -871,7 +1647,7 @@ export function useAudiobookPlayer({
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [cancelVisualTimers]);
+  }, [cancelVisualTimers, pollStreamTimeline]);
 
   const pause = useCallback(() => {
     cancelVisualTimers();
@@ -913,18 +1689,17 @@ export function useAudiobookPlayer({
     stopPreview();
     setAudioError(null);
 
-    // Resume the exact paused stitched track instantly (crucial for Lock Screen Play)
+    // Resume the exact paused stream or stitched track instantly (crucial for Lock Screen Play)
     const audio = audioElRef.current;
+    const stream = activeStreamRef.current;
     const track = activeTrackRef.current;
-    if (
-      audio &&
-      track &&
-      track.bookId === bookIdRef.current &&
-      track.voiceKey === voiceRef.current.voiceKey &&
-      audio.src &&
-      audio.currentTime > 0 &&
-      !audio.ended
-    ) {
+    const resumable =
+      stream && stream.bookId === bookIdRef.current && stream.voiceKey === voiceRef.current.voiceKey
+        ? stream
+        : track && track.bookId === bookIdRef.current && track.voiceKey === voiceRef.current.voiceKey
+          ? track
+          : null;
+    if (audio && resumable && audio.src && audio.currentTime > 0 && !audio.ended) {
       isPlayingRef.current = true;
       setIsPlaying(true);
       audio.playbackRate = rateRef.current;
@@ -940,8 +1715,12 @@ export function useAudiobookPlayer({
               rafRef.current = null;
               return;
             }
+            const activeTimeline = activeStreamRef.current
+              ? activeStreamRef.current.timeline
+              : activeTrackRef.current?.timeline;
+            if (!activeTimeline) return;
             const nowMs = audio.currentTime * 1000;
-            const entry = findTimelineEntryAtMs(track.timeline, nowMs);
+            const entry = findTimelineEntryAtMs(activeTimeline, nowMs);
             if (entry && entry.alignedBoundaries.length > 0) {
               const syncMs = nowMs + 35;
               let matchedWord = entry.alignedBoundaries[0].wordIndex;
@@ -953,8 +1732,9 @@ export function useAudiobookPlayer({
                 }
               }
               const nextWordIdx = entry.startWordIndex + matchedWord;
-              if (nextWordIdx !== track.lastReportedWord) {
-                track.lastReportedWord = nextWordIdx;
+              const targetState = activeStreamRef.current ?? activeTrackRef.current;
+              if (targetState && nextWordIdx !== targetState.lastReportedWord) {
+                targetState.lastReportedWord = nextWordIdx;
                 setActiveWordIndex(nextWordIdx);
               }
             }
@@ -1007,21 +1787,35 @@ export function useAudiobookPlayer({
       onPositionChangeRef.current(p, s);
       updateMediaSessionMetadata(p);
 
-      // Instant 0ms seek if target sentence lives inside the currently loaded stitched track
+      // Instant 0ms seek if target sentence is already loaded inside the active stream or stitched track
+      const stream = activeStreamRef.current;
       const track = activeTrackRef.current;
+      const activeTimelineSource = stream ?? track;
       const audio = audioElRef.current;
-      if (isPlayingRef.current && track && audio && audio.src) {
-        const match = track.timeline.find(
+      if (isPlayingRef.current && activeTimelineSource && audio && audio.src) {
+        const match = activeTimelineSource.timeline.find(
           (entry) => entry.pageNumber === p && entry.sentenceIndex === s
         );
         if (match) {
-          track.lastReportedPage = p;
-          track.lastReportedSentence = s;
-          track.lastReportedWord = match.startWordIndex;
-          setActiveWordIndex(match.startWordIndex);
-          audio.currentTime = Math.max(0, match.startMs / 1000);
-          updateMediaSessionPosition(audio);
-          return;
+          const targetSec = Math.max(0, match.startMs / 1000);
+          let canSeek = !stream;
+          if (stream && audio.seekable) {
+            for (let i = 0; i < audio.seekable.length; i++) {
+              if (targetSec >= audio.seekable.start(i) && targetSec <= audio.seekable.end(i)) {
+                canSeek = true;
+                break;
+              }
+            }
+          }
+          if (canSeek) {
+            activeTimelineSource.lastReportedPage = p;
+            activeTimelineSource.lastReportedSentence = s;
+            activeTimelineSource.lastReportedWord = match.startWordIndex;
+            setActiveWordIndex(match.startWordIndex);
+            audio.currentTime = targetSec;
+            updateMediaSessionPosition(audio);
+            return;
+          }
         }
       }
 
@@ -1029,10 +1823,19 @@ export function useAudiobookPlayer({
         void startTrackAt(p, s, 0);
       } else {
         setActiveWordIndex(-1);
+        stopActiveServerStream();
         revokeActiveTrack();
+        revokePreparedNextTrack();
       }
     },
-    [revokeActiveTrack, startTrackAt, updateMediaSessionMetadata, updateMediaSessionPosition]
+    [
+      revokeActiveTrack,
+      revokePreparedNextTrack,
+      startTrackAt,
+      stopActiveServerStream,
+      updateMediaSessionMetadata,
+      updateMediaSessionPosition,
+    ]
   );
 
   // Register iOS Lock Screen & Android Control Center controls (Media Session API)
@@ -1128,23 +1931,34 @@ export function useAudiobookPlayer({
     if (lastVoiceIdRef.current !== voice.id) {
       lastVoiceIdRef.current = voice.id;
       cancelBufferPump();
+      stopActiveServerStream();
       bufferFailedKeysRef.current.clear();
       revokeActiveTrack();
+      revokePreparedNextTrack();
       if (isPlayingRef.current) {
         void startTrackAt(pageNumRef.current, sentenceIdxRef.current, 0);
       }
     }
-  }, [voice.id, startTrackAt, cancelBufferPump, revokeActiveTrack]);
+  }, [
+    voice.id,
+    startTrackAt,
+    cancelBufferPump,
+    revokeActiveTrack,
+    revokePreparedNextTrack,
+    stopActiveServerStream,
+  ]);
 
   const lastBookIdRef = useRef(bookId);
   useEffect(() => {
     if (lastBookIdRef.current !== bookId) {
       lastBookIdRef.current = bookId;
       cancelBufferPump();
+      stopActiveServerStream();
       bufferFailedKeysRef.current.clear();
       revokeActiveTrack();
+      revokePreparedNextTrack();
     }
-  }, [bookId, cancelBufferPump, revokeActiveTrack]);
+  }, [bookId, cancelBufferPump, revokeActiveTrack, revokePreparedNextTrack, stopActiveServerStream]);
 
   const setSleepTimer = useCallback((option: SleepTimerOption) => {
     setSleepTimerState(option);
@@ -1176,6 +1990,10 @@ export function useAudiobookPlayer({
       runIdRef.current += 1;
       cancelBufferPump();
       stopAllAudio({ preserveTrack: false });
+      if (silentBridgeUrlRef.current) {
+        URL.revokeObjectURL(silentBridgeUrlRef.current);
+        silentBridgeUrlRef.current = null;
+      }
       stopPreview();
       audioCacheRef.current.clear();
       updateMediaSessionPlaybackState('none');

@@ -230,3 +230,28 @@ export function findTimelineEntryAtMs(
   }
   return timeline[timeline.length - 1];
 }
+
+/**
+ * Generates a short valid silent MPEG-2 Layer III (24 kHz, 48 kbps, mono) MP3 buffer.
+ * Playing this synchronously inside onended prevents iOS Safari from terminating the
+ * lock-screen audio session during brief network waits between chapters.
+ */
+export function createSilentMp3Bytes(durationMs = 1200): Uint8Array {
+  const frameSize = 144;
+  const frameDurationMs = 24;
+  const frameCount = Math.max(4, Math.ceil(durationMs / frameDurationMs));
+  const bytes = new Uint8Array(frameCount * frameSize);
+
+  for (let i = 0; i < frameCount; i++) {
+    const off = i * frameSize;
+    // MPEG-2 Layer III, 24 kHz, 48 kbps, mono (CBR, no CRC)
+    bytes[off] = 0xff;
+    bytes[off + 1] = 0xf3;
+    bytes[off + 2] = 0x64;
+    bytes[off + 3] = 0xc4;
+    // Fill ancillary bytes with 0x55 padding (matches LAME/Edge TTS silent frame body)
+    bytes.fill(0x55, off + 21, off + frameSize);
+  }
+
+  return bytes;
+}

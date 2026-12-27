@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -238,8 +239,178 @@ async function synthesizeWithRetry(voice: string, text: string): Promise<Synthes
   }
 }
 
+// ---- Continuous HTTP MP3 Streaming for uninterrupted iOS/Android locked-screen playback ----
+const BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const BITRATES_V2_L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const SAMPLE_RATES_V1 = [44100, 48000, 32000, 0];
+const SAMPLE_RATES_V2 = [22050, 24000, 16000, 0];
+const SAMPLE_RATES_V25 = [11025, 12000, 8000, 0];
+const NATURAL_STREAM_TAIL_MS = 180;
+
+function trimMp3BufferTrailingSilence(
+  buffer: Buffer,
+  wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>,
+  tailMs = NATURAL_STREAM_TAIL_MS
+): { buffer: Buffer; durationMs: number } {
+  const frames: Array<{ offset: number; length: number; durationMs: number }> = [];
+  let offset = 0;
+
+  while (offset + 4 <= buffer.length) {
+    if (buffer[offset] !== 0xff || (buffer[offset + 1] & 0xe0) !== 0xe0) break;
+    const versionBits = (buffer[offset + 1] >> 3) & 0x03;
+    const layerBits = (buffer[offset + 1] >> 1) & 0x03;
+    const bitrateIdx = (buffer[offset + 2] >> 4) & 0x0f;
+    const sampleRateIdx = (buffer[offset + 2] >> 2) & 0x03;
+    const padding = (buffer[offset + 2] >> 1) & 0x01;
+    if (layerBits !== 0x01 || versionBits === 0x01) break;
+
+    const isV1 = versionBits === 0x03;
+    const bitrateKbps = isV1 ? BITRATES_V1_L3[bitrateIdx] : BITRATES_V2_L3[bitrateIdx];
+    const sampleRate = isV1
+      ? SAMPLE_RATES_V1[sampleRateIdx]
+      : versionBits === 0x02
+        ? SAMPLE_RATES_V2[sampleRateIdx]
+        : SAMPLE_RATES_V25[sampleRateIdx];
+    if (!bitrateKbps || !sampleRate) break;
+
+    const samplesPerFrame = isV1 ? 1152 : 576;
+    const coeff = isV1 ? 144 : 72;
+    const frameLength = Math.floor((coeff * bitrateKbps * 1000) / sampleRate) + padding;
+    if (frameLength <= 0 || offset + frameLength > buffer.length) break;
+
+    frames.push({
+      offset,
+      length: frameLength,
+      durationMs: (samplesPerFrame / sampleRate) * 1000,
+    });
+    offset += frameLength;
+  }
+
+  if (frames.length === 0) {
+    return { buffer, durationMs: Math.round((buffer.length / 6000) * 1000) };
+  }
+
+  let maxEndMs = 0;
+  for (const b of wordBoundaries) {
+    const end = b.offsetMs + Math.max(0, b.durationMs);
+    if (end > maxEndMs) maxEndMs = end;
+  }
+  const trimEndMs = maxEndMs > 0 ? maxEndMs + Math.max(0, tailMs) : null;
+
+  let keepCount = frames.length;
+  if (trimEndMs !== null && trimEndMs > 0) {
+    let elapsedMs = 0;
+    for (let i = 0; i < frames.length; i++) {
+      elapsedMs += frames[i].durationMs;
+      if (elapsedMs >= trimEndMs) {
+        keepCount = i + 1;
+        break;
+      }
+    }
+  }
+
+  const lastKept = frames[keepCount - 1];
+  const endByte = lastKept.offset + lastKept.length;
+  const durationMs = frames.slice(0, keepCount).reduce((sum, f) => sum + f.durationMs, 0);
+  return { buffer: buffer.subarray(0, endByte), durationMs };
+}
+
+function createSilentMp3Buffer(durationMs = 480): { buffer: Buffer; durationMs: number } {
+  const frameSize = 144;
+  const frameDurationMs = 24;
+  const frameCount = Math.max(4, Math.ceil(durationMs / frameDurationMs));
+  const buffer = Buffer.alloc(frameCount * frameSize);
+  for (let i = 0; i < frameCount; i++) {
+    const off = i * frameSize;
+    buffer[off] = 0xff;
+    buffer[off + 1] = 0xf3;
+    buffer[off + 2] = 0x64;
+    buffer[off + 3] = 0xc4;
+    buffer.fill(0x55, off + 21, off + frameSize);
+  }
+  return { buffer, durationMs: frameCount * frameDurationMs };
+}
+
+interface StreamSegmentInput {
+  pageNumber: number;
+  sentenceIndex: number;
+  startWordIndex: number;
+  text: string;
+}
+
+interface StreamTimelineEntry {
+  pageNumber: number;
+  sentenceIndex: number;
+  startWordIndex: number;
+  startMs: number;
+  endMs: number;
+  wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
+}
+
+interface StreamSession {
+  id: string;
+  voice: string;
+  segments: StreamSegmentInput[];
+  timeline: StreamTimelineEntry[];
+  done: boolean;
+  stopped: boolean;
+  activeStreamId: number;
+  lastAccessAt: number;
+}
+
+const MAX_STREAM_SESSIONS = 24;
+const MAX_STREAM_SEGMENTS = 1500;
+const STREAM_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const STREAM_PREFETCH_WINDOW = 3;
+const streamSessions = new Map<string, StreamSession>();
+
+function pruneStreamSessions(): void {
+  const now = Date.now();
+  for (const [id, session] of streamSessions.entries()) {
+    if (now - session.lastAccessAt > STREAM_SESSION_TTL_MS) {
+      session.stopped = true;
+      streamSessions.delete(id);
+    }
+  }
+  while (streamSessions.size >= MAX_STREAM_SESSIONS) {
+    const oldest = streamSessions.keys().next().value;
+    if (!oldest) break;
+    const oldSession = streamSessions.get(oldest);
+    if (oldSession) oldSession.stopped = true;
+    streamSessions.delete(oldest);
+  }
+}
+
+async function synthesizeTrimmedSegment(
+  voice: string,
+  text: string
+): Promise<{
+  buffer: Buffer;
+  durationMs: number;
+  wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
+}> {
+  try {
+    const clip = await synthesizeWithRetry(voice, text);
+    const raw = Buffer.from(clip.audioBase64, 'base64');
+    const trimmed = trimMp3BufferTrailingSilence(raw, clip.wordBoundaries, NATURAL_STREAM_TAIL_MS);
+    return {
+      buffer: trimmed.buffer,
+      durationMs: trimmed.durationMs,
+      wordBoundaries: clip.wordBoundaries,
+    };
+  } catch (err: unknown) {
+    console.error('[StreamTTS] skipping failed segment:', err instanceof Error ? err.message : err);
+    const silence = createSilentMp3Buffer(480);
+    return {
+      buffer: silence.buffer,
+      durationMs: silence.durationMs,
+      wordBoundaries: [],
+    };
+  }
+}
+
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 app.post('/api/neural-tts', async (req, res) => {
   const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
@@ -270,6 +441,232 @@ app.post('/api/neural-tts', async (req, res) => {
       error:
         'Could not reach the voice service right now. Spoken Folio will keep trying when you tap Play or Download.',
     });
+  }
+});
+
+app.post('/api/tts/stream-session', (req, res) => {
+  const requestedVoice =
+    typeof req.body?.voice === 'string' ? req.body.voice : DEFAULT_NEURAL_VOICE;
+  const rawSegments = Array.isArray(req.body?.segments) ? req.body.segments : [];
+  const voice = resolveServerVoice(requestedVoice);
+
+  const segments: StreamSegmentInput[] = [];
+  for (const item of rawSegments) {
+    if (segments.length >= MAX_STREAM_SEGMENTS) break;
+    if (!item || typeof item !== 'object') continue;
+    const rawText = typeof item.text === 'string' ? item.text : '';
+    const text = rawText.replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 2200) continue;
+    const pageNumber =
+      typeof item.pageNumber === 'number' && Number.isFinite(item.pageNumber)
+        ? Math.max(1, Math.floor(item.pageNumber))
+        : 1;
+    const sentenceIndex =
+      typeof item.sentenceIndex === 'number' && Number.isFinite(item.sentenceIndex)
+        ? Math.max(0, Math.floor(item.sentenceIndex))
+        : 0;
+    const startWordIndex =
+      typeof item.startWordIndex === 'number' && Number.isFinite(item.startWordIndex)
+        ? Math.max(0, Math.floor(item.startWordIndex))
+        : 0;
+    segments.push({ pageNumber, sentenceIndex, startWordIndex, text });
+  }
+
+  if (segments.length === 0) {
+    res.status(400).json({ error: 'At least one readable sentence is required.' });
+    return;
+  }
+
+  pruneStreamSessions();
+  const id = crypto.randomBytes(12).toString('hex');
+  const session: StreamSession = {
+    id,
+    voice,
+    segments,
+    timeline: [],
+    done: false,
+    stopped: false,
+    activeStreamId: 0,
+    lastAccessAt: Date.now(),
+  };
+  streamSessions.set(id, session);
+
+  // Warm the first 2 clips immediately so the audio element starts speaking fast
+  for (let i = 0; i < Math.min(2, segments.length); i++) {
+    void synthesizeWithRetry(voice, segments[i].text).catch(() => {
+      // Stream handler retries or bridges safely if needed
+    });
+  }
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({ sessionId: id, totalSegments: segments.length });
+});
+
+app.post('/api/tts/stream-session/:sessionId/stop', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (session) {
+    session.stopped = true;
+    session.activeStreamId += 1;
+    streamSessions.delete(req.params.sessionId);
+  }
+  res.status(204).end();
+});
+
+app.get('/api/tts/stream/:sessionId/timeline', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ error: 'Stream session not found.' });
+    return;
+  }
+  session.lastAccessAt = Date.now();
+  const sinceRaw = Number(req.query.since);
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({
+    done: session.done,
+    totalSegments: session.segments.length,
+    nextIndex: session.timeline.length,
+    entries: session.timeline.slice(since),
+  });
+});
+
+app.head('/api/tts/stream/:sessionId', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session) {
+    res.status(404).end();
+    return;
+  }
+  session.lastAccessAt = Date.now();
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Cache-Control', 'no-store, no-transform');
+  res.status(200).end();
+});
+
+app.get('/api/tts/stream/:sessionId', async (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session || session.stopped) {
+    res.status(404).json({ error: 'Stream session not found.' });
+    return;
+  }
+  session.lastAccessAt = Date.now();
+
+  // iOS Safari AVPlayer sends a tiny bytes=0-1 probe before opening a media stream.
+  // Answer with a valid 2-byte MP3 sync prefix without consuming the session.
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  if (rangeHeader === 'bytes=0-1') {
+    res.status(206);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Range', 'bytes 0-1/*');
+    res.setHeader('Content-Length', '2');
+    res.setHeader('Cache-Control', 'no-store, no-transform');
+    res.end(Buffer.from([0xff, 0xf3]));
+    return;
+  }
+
+  const streamRunId = ++session.activeStreamId;
+  session.timeline = [];
+  session.done = false;
+
+  res.status(200);
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Cache-Control', 'no-store, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  const onClose = () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  };
+  res.on('close', onClose);
+
+  const waitForDrain = () =>
+    new Promise<void>((resolve) => {
+      if (clientClosed || res.destroyed) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        res.off('drain', done);
+        res.off('close', done);
+        resolve();
+      };
+      res.once('drain', done);
+      res.once('close', done);
+    });
+
+  const prefetched = new Map<
+    number,
+    Promise<{
+      buffer: Buffer;
+      durationMs: number;
+      wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
+    }>
+  >();
+
+  const schedulePrefetch = (fromIdx: number) => {
+    const endIdx = Math.min(session.segments.length, fromIdx + STREAM_PREFETCH_WINDOW);
+    for (let j = fromIdx; j < endIdx; j++) {
+      if (!prefetched.has(j)) {
+        const seg = session.segments[j];
+        prefetched.set(j, synthesizeTrimmedSegment(session.voice, seg.text));
+      }
+    }
+  };
+
+  let cursorMs = 0;
+  try {
+    schedulePrefetch(0);
+    for (let i = 0; i < session.segments.length; i++) {
+      if (clientClosed || res.destroyed || session.stopped || session.activeStreamId !== streamRunId) {
+        break;
+      }
+      session.lastAccessAt = Date.now();
+      schedulePrefetch(i + 1);
+
+      const seg = session.segments[i];
+      const job = prefetched.get(i) ?? synthesizeTrimmedSegment(session.voice, seg.text);
+      const result = await job;
+      prefetched.delete(i);
+
+      if (clientClosed || res.destroyed || session.stopped || session.activeStreamId !== streamRunId) {
+        break;
+      }
+
+      const startMs = cursorMs;
+      const endMs = startMs + result.durationMs;
+      cursorMs = endMs;
+
+      session.timeline.push({
+        pageNumber: seg.pageNumber,
+        sentenceIndex: seg.sentenceIndex,
+        startWordIndex: seg.startWordIndex,
+        startMs,
+        endMs,
+        wordBoundaries: result.wordBoundaries,
+      });
+
+      const ok = res.write(result.buffer);
+      if (!ok) {
+        await waitForDrain();
+      }
+    }
+
+    if (session.activeStreamId === streamRunId && !session.stopped && !clientClosed) {
+      session.done = true;
+    }
+  } catch (err: unknown) {
+    console.error('[StreamTTS] stream error:', err instanceof Error ? err.message : err);
+  } finally {
+    res.off('close', onClose);
+    prefetched.clear();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
   }
 });
 

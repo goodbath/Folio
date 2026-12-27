@@ -12,7 +12,7 @@ export interface NeuralTtsResponsePayload {
   wordBoundaries: WordBoundary[];
 }
 
-export const DEFAULT_BUFFER_AHEAD_COUNT = 10;
+export const DEFAULT_BUFFER_AHEAD_COUNT = 40;
 export const DEFAULT_RETRY_ATTEMPTS = 3;
 // Edge TTS MP3 clips bake ~0.8–1.1s of dead trailing silence after the last word.
 // Keep a brief natural breath after the final word boundary before advancing.
@@ -83,6 +83,76 @@ export function collectUpcomingSentences(
   }
 
   return targets;
+}
+
+export interface StreamSegmentPayload {
+  pageNumber: number;
+  sentenceIndex: number;
+  startWordIndex: number;
+  text: string;
+}
+
+export const MAX_STREAM_SEGMENTS = 1500;
+
+/**
+ * Collects the starting sentence (sliced from startWordIndex if mid-sentence)
+ * followed by all remaining readable sentences across subsequent pages/chapters
+ * so the server can stream them as one uninterrupted audio/mpeg track.
+ */
+export function buildStreamSegments(
+  pages: BookPage[],
+  startPageNumber: number,
+  startSentenceIndex: number,
+  startWordIndex = 0,
+  autoAdvancePage = true,
+  maxSegments = MAX_STREAM_SEGMENTS
+): StreamSegmentPayload[] {
+  if (maxSegments <= 0 || pages.length === 0) return [];
+  const startPage = pages.find((pg) => pg.pageNumber === startPageNumber);
+  if (!startPage || startPage.sentences.length === 0) return [];
+
+  const clampedIdx = Math.max(0, Math.min(startPage.sentences.length - 1, startSentenceIndex));
+  const firstSentence = startPage.sentences[clampedIdx];
+  const clampedWordIdx = Math.max(
+    0,
+    Math.min(Math.max(0, firstSentence.words.length - 1), startWordIndex)
+  );
+  const startChar = firstSentence.words[clampedWordIdx]?.start ?? 0;
+  const firstText = (clampedWordIdx > 0 ? firstSentence.text.slice(startChar) : firstSentence.text)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const segments: StreamSegmentPayload[] = [];
+  if (firstText) {
+    segments.push({
+      pageNumber: startPageNumber,
+      sentenceIndex: clampedIdx,
+      startWordIndex: clampedWordIdx,
+      text: firstText,
+    });
+  }
+
+  if (segments.length >= maxSegments) return segments;
+
+  const upcoming = collectUpcomingSentences(
+    pages,
+    startPageNumber,
+    clampedIdx,
+    maxSegments - segments.length,
+    autoAdvancePage
+  );
+  for (const target of upcoming) {
+    const cleanText = target.text.replace(/\s+/g, ' ').trim();
+    if (!cleanText) continue;
+    segments.push({
+      pageNumber: target.pageNumber,
+      sentenceIndex: target.sentenceIndex,
+      startWordIndex: 0,
+      text: cleanText,
+    });
+  }
+
+  return segments;
 }
 
 export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {

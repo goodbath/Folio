@@ -32,6 +32,7 @@ import {
   summarizeOfflinePageStatus,
 } from '../src/lib/offlineAudioStore.ts';
 import {
+  buildStreamSegments,
   collectUpcomingSentences,
   computeRetryDelayMs,
   fetchNeuralClipWithRetry,
@@ -39,6 +40,7 @@ import {
   shouldRetryTtsStatus,
 } from '../src/lib/ttsBuffer.ts';
 import {
+  createSilentMp3Bytes,
   findTimelineEntryAtMs,
   parseMp3Frames,
   stitchMp3Segments,
@@ -422,6 +424,23 @@ describe('Rolling TTS buffer & retry helpers', () => {
       900
     );
   });
+
+  it('builds a full-book stream playlist starting mid-sentence across pages', () => {
+    const { pages } = loadFixtureBook();
+    const totalSentences = pages.reduce((sum, pg) => sum + pg.sentences.length, 0);
+    const full = buildStreamSegments(pages, 1, 0, 2, true, 1500);
+    assert.equal(full.length, totalSentences);
+    assert.equal(full[0].pageNumber, 1);
+    assert.equal(full[0].sentenceIndex, 0);
+    assert.equal(full[0].startWordIndex, 2);
+    assert.equal(full[full.length - 1].pageNumber, pages[pages.length - 1].pageNumber);
+
+    const capped = buildStreamSegments(pages, 1, 0, 0, true, 3);
+    assert.equal(capped.length, 3);
+
+    const singlePage = buildStreamSegments(pages, 1, 0, 0, false, 1500);
+    assert.equal(singlePage.length, pages[0].sentences.length);
+  });
 });
 
 function makeSyntheticEdgeMp3(frameCount: number): Uint8Array {
@@ -494,6 +513,19 @@ describe('Continuous MP3 stitching for background playback', () => {
       findTimelineEntryAtMs(result.timeline, result.timeline[1].startMs + 50)?.sentenceIndex,
       1
     );
+  });
+
+  it('generates valid silent MPEG-2 Layer III keep-alive bridge frames', () => {
+    const bytes = createSilentMp3Bytes(1200);
+    const frames = parseMp3Frames(bytes);
+    assert.ok(frames.length >= 50);
+    assert.equal(frames.length * 144, bytes.byteLength);
+    const durationMs = frames.reduce((sum, frame) => sum + frame.durationMs, 0);
+    assert.ok(durationMs >= 1200);
+    assert.equal(bytes[0], 0xff);
+    assert.equal(bytes[1], 0xf3);
+    assert.equal(bytes[2], 0x64);
+    assert.equal(bytes[3], 0xc4);
   });
 });
 
