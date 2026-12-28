@@ -306,9 +306,10 @@ describe('Sentence & word highlight synchronization', () => {
 
 describe('Neural voice catalog', () => {
   it('defaults to Natasha (Australian) and maps legacy voice IDs to fast narrators', () => {
-    assert.equal(NEURAL_VOICES.length, 8);
+    assert.equal(NEURAL_VOICES.length, 9);
     assert.equal(DEFAULT_VOICE_ID, 'neural:en-AU-NatashaNeural');
     assert.equal(resolveVoice(DEFAULT_VOICE_ID).name, 'Natasha');
+    assert.equal(resolveVoice('neural:en-NZ-MitchellNeural').name, 'Mitchell');
     assert.equal(resolveVoice('neural:en-AU-WilliamMultilingualNeural').name, 'Oliver');
     assert.equal(resolveVoice('neural:en-US-AndrewMultilingualNeural').name, 'Brian');
     assert.equal(resolveVoice('studio:Kore').name, 'Natasha');

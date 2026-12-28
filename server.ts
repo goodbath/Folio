@@ -14,6 +14,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 const ALLOWED_NEURAL_VOICES: ReadonlySet<string> = new Set([
   'en-AU-NatashaNeural',
+  'en-NZ-MitchellNeural',
   'en-GB-OliverNeural',
   'en-GB-RyanNeural',
   'en-GB-HollieNeural',

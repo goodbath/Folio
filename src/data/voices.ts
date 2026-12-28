@@ -14,6 +14,18 @@ export const NEURAL_VOICES: VoiceOption[] = [
       'Every quiet page unfolds smoothly with natural rhythm, warmth, and clear articulation.',
   },
   {
+    id: 'neural:en-NZ-MitchellNeural',
+    name: 'Mitchell',
+    label: 'Mitchell · Natural',
+    accent: 'New Zealand',
+    description: 'Relaxed, warm New Zealand male narrator with crisp, fast pacing.',
+    source: 'neural',
+    voiceKey: 'en-NZ-MitchellNeural',
+    lang: 'en-NZ',
+    previewText:
+      'Quiet hills faded into the evening mist as the story carried steadily across each page.',
+  },
+  {
     id: 'neural:en-GB-OliverNeural',
     name: 'Oliver',
     label: 'Oliver · Natural',
