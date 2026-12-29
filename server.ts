@@ -344,6 +344,8 @@ interface StreamTimelineEntry {
   startWordIndex: number;
   startMs: number;
   endMs: number;
+  startByte: number;
+  endByte: number;
   wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
 }
 
@@ -355,6 +357,9 @@ interface StreamSession {
   done: boolean;
   stopped: boolean;
   activeStreamId: number;
+  generation: number;
+  hasStarted: boolean;
+  totalBytesEmitted: number;
   lastAccessAt: number;
 }
 
@@ -487,6 +492,9 @@ app.post('/api/tts/stream-session', (req, res) => {
     done: false,
     stopped: false,
     activeStreamId: 0,
+    generation: 1,
+    hasStarted: false,
+    totalBytesEmitted: 0,
     lastAccessAt: Date.now(),
   };
   streamSessions.set(id, session);
@@ -523,6 +531,7 @@ app.get('/api/tts/stream/:sessionId/timeline', (req, res) => {
   const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
   res.setHeader('Cache-Control', 'no-store');
   res.status(200).json({
+    generation: session.generation,
     done: session.done,
     totalSegments: session.segments.length,
     nextIndex: session.timeline.length,
@@ -551,8 +560,8 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
   }
   session.lastAccessAt = Date.now();
 
-  // iOS Safari AVPlayer sends a tiny bytes=0-1 probe before opening a media stream.
-  // Answer with a valid 2-byte MP3 sync prefix without consuming the session.
+  // Parse optional Range header. iOS Safari AVPlayer sends bytes=0-1 to probe,
+  // and may send bytes=START- when reconnecting after a brief stall or screen lock.
   const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
   if (rangeHeader === 'bytes=0-1') {
     res.status(206);
@@ -564,11 +573,69 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     return;
   }
 
-  const streamRunId = ++session.activeStreamId;
-  session.timeline = [];
-  session.done = false;
+  let requestedByteStart = 0;
+  let isRangeResume = false;
+  const rangeMatch = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+  if (rangeMatch) {
+    requestedByteStart = Math.max(0, Number(rangeMatch[1]) || 0);
+    isRangeResume = requestedByteStart > 0;
+  }
 
-  res.status(200);
+  // Decide starting segment WITHOUT ever silently restarting from page 0 mid-book.
+  let startIndex = 0;
+  let skipBytesInFirstSegment = 0;
+  let cursorMs = 0;
+  let cursorByte = 0;
+
+  if (isRangeResume && session.timeline.length > 0) {
+    // Align cleanly to MPEG-2 Layer III 144-byte frame boundary
+    const frameAlignedByte = Math.floor(requestedByteStart / 144) * 144;
+    const matchIdx = session.timeline.findIndex(
+      (entry) => frameAlignedByte >= entry.startByte && frameAlignedByte < entry.endByte
+    );
+    if (matchIdx >= 0) {
+      const matched = session.timeline[matchIdx];
+      startIndex = matchIdx;
+      skipBytesInFirstSegment = Math.max(0, frameAlignedByte - matched.startByte);
+      cursorMs = matched.startMs;
+      cursorByte = matched.startByte;
+    } else if (frameAlignedByte >= session.totalBytesEmitted) {
+      // Resume seamlessly at the very next unstreamed segment
+      startIndex = session.timeline.length;
+      const last = session.timeline[session.timeline.length - 1];
+      cursorMs = last.endMs;
+      cursorByte = last.endByte;
+    } else {
+      res.status(416).end();
+      return;
+    }
+  } else if (session.hasStarted && session.timeline.length > 2) {
+    // Never silently restart a progressed stream from segment 0 — that causes
+    // old pages to loop while the client timeline marches forward.
+    // Signal 410 Gone so the client starts a fresh stream from its current heard sentence.
+    res.status(410).json({ error: 'Stream expired. Restart from current position.' });
+    return;
+  } else if (!session.hasStarted) {
+    session.hasStarted = true;
+    session.timeline = [];
+    session.done = false;
+    session.totalBytesEmitted = 0;
+  }
+
+  if (startIndex >= session.segments.length && session.done) {
+    res.status(204).end();
+    return;
+  }
+
+  const streamRunId = ++session.activeStreamId;
+
+  if (isRangeResume) {
+    const responseStart = Math.max(0, cursorByte + skipBytesInFirstSegment);
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${responseStart}-/*`);
+  } else {
+    res.status(200);
+  }
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Accept-Ranges', 'none');
   res.setHeader('Cache-Control', 'no-store, no-transform');
@@ -618,10 +685,9 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     }
   };
 
-  let cursorMs = 0;
   try {
-    schedulePrefetch(0);
-    for (let i = 0; i < session.segments.length; i++) {
+    schedulePrefetch(startIndex);
+    for (let i = startIndex; i < session.segments.length; i++) {
       if (clientClosed || res.destroyed || session.stopped || session.activeStreamId !== streamRunId) {
         break;
       }
@@ -637,22 +703,42 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
         break;
       }
 
-      const startMs = cursorMs;
-      const endMs = startMs + result.durationMs;
-      cursorMs = endMs;
+      let chunkToWrite = result.buffer;
+      if (i === startIndex && skipBytesInFirstSegment > 0) {
+        const safeSkip = Math.min(skipBytesInFirstSegment, chunkToWrite.length);
+        chunkToWrite = chunkToWrite.subarray(safeSkip);
+        skipBytesInFirstSegment = 0;
+      }
 
-      session.timeline.push({
-        pageNumber: seg.pageNumber,
-        sentenceIndex: seg.sentenceIndex,
-        startWordIndex: seg.startWordIndex,
-        startMs,
-        endMs,
-        wordBoundaries: result.wordBoundaries,
-      });
+      if (i === session.timeline.length) {
+        const startMs = cursorMs;
+        const endMs = startMs + result.durationMs;
+        const startByte = cursorByte;
+        const endByte = startByte + result.buffer.length;
+        cursorMs = endMs;
+        cursorByte = endByte;
+        session.totalBytesEmitted = endByte;
 
-      const ok = res.write(result.buffer);
-      if (!ok) {
-        await waitForDrain();
+        session.timeline.push({
+          pageNumber: seg.pageNumber,
+          sentenceIndex: seg.sentenceIndex,
+          startWordIndex: seg.startWordIndex,
+          startMs,
+          endMs,
+          startByte,
+          endByte,
+          wordBoundaries: result.wordBoundaries,
+        });
+      } else if (i < session.timeline.length) {
+        cursorMs = session.timeline[i].endMs;
+        cursorByte = session.timeline[i].endByte;
+      }
+
+      if (chunkToWrite.length > 0) {
+        const ok = res.write(chunkToWrite);
+        if (!ok) {
+          await waitForDrain();
+        }
       }
     }
 

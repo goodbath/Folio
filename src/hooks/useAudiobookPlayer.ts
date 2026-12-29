@@ -86,6 +86,7 @@ interface ActiveStreamState {
   bookId: string;
   voiceKey: string;
   startPageNumber: number;
+  generation: number;
   totalSegments: number;
   done: boolean;
   timeline: StitchedTimelineEntry[];
@@ -1150,12 +1151,24 @@ export function useAudiobookPlayer({
       );
       if (!response.ok || activeStreamRef.current !== stream) return;
       const payload = (await response.json()) as {
+        generation?: number;
         done?: boolean;
         totalSegments?: number;
         nextIndex?: number;
         entries?: StreamTimelineApiEntry[];
       };
       if (activeStreamRef.current !== stream) return;
+      if (
+        typeof payload.generation === 'number' &&
+        payload.generation !== stream.generation
+      ) {
+        stream.generation = payload.generation;
+        stream.timeline = [];
+        stream.nextSince = 0;
+        streamPollInflightRef.current = false;
+        void pollStreamTimeline(stream);
+        return;
+      }
       if (Array.isArray(payload.entries) && payload.entries.length > 0) {
         for (const item of payload.entries) {
           const pg = pagesRef.current.find((p) => p.pageNumber === item.pageNumber);
@@ -1252,6 +1265,7 @@ export function useAudiobookPlayer({
         bookId: bookIdRef.current,
         voiceKey: currentVoice.voiceKey,
         startPageNumber: pageNumber,
+        generation: 1,
         totalSegments,
         done: false,
         timeline: [],
@@ -1370,14 +1384,23 @@ export function useAudiobookPlayer({
         if (activeStreamRef.current !== stream) return;
         cancelVisualTimers();
 
+        const nowMs = audio.currentTime * 1000;
+        const heardEntry = findTimelineEntryAtMs(stream.timeline, nowMs);
         const lastEntry = stream.timeline[stream.timeline.length - 1];
-        const resumeFrom = lastEntry
+        const finishedAllBuffered =
+          stream.done && (!lastEntry || nowMs >= Math.max(0, lastEntry.endMs - 2500));
+
+        const resumeFrom = finishedAllBuffered && lastEntry
           ? findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex)
-          : findNextPlayablePosition(pageNumRef.current, sentenceIdxRef.current);
+          : heardEntry
+            ? findNextPlayablePosition(heardEntry.pageNumber, heardEntry.sentenceIndex)
+            : findNextPlayablePosition(pageNumRef.current, sentenceIdxRef.current);
 
         // If we hit a batch cap (1,500 sentences) or the stream disconnected early mid-book,
-        // seamlessly open the next continuous stream session so playback keeps going forever!
+        // seamlessly open the next continuous stream session from the actual heard sentence!
         if (resumeFrom && sleepTimerRef.current !== 'page') {
+          pageNumRef.current = resumeFrom.pageNumber;
+          sentenceIdxRef.current = resumeFrom.sentenceIndex;
           stopActiveServerStream();
           const controller = new AbortController();
           abortRef.current = controller;
@@ -1406,13 +1429,28 @@ export function useAudiobookPlayer({
       audio.onerror = () => {
         if (runIdRef.current !== currentRun || activeStreamRef.current !== stream) return;
         cancelVisualTimers();
-        const lastEntry = stream.timeline[stream.timeline.length - 1];
-        const retryPos = lastEntry
-          ? findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex)
+        const nowMs = audio.currentTime * 1000;
+        const heardEntry = findTimelineEntryAtMs(stream.timeline, nowMs);
+        const retryPos = heardEntry
+          ? { pageNumber: heardEntry.pageNumber, sentenceIndex: heardEntry.sentenceIndex }
           : { pageNumber: pageNumRef.current, sentenceIndex: sentenceIdxRef.current };
+        pageNumRef.current = retryPos.pageNumber;
+        sentenceIdxRef.current = retryPos.sentenceIndex;
         stopActiveServerStream();
-        if (retryPos && typeof navigator !== 'undefined' && navigator.onLine !== false) {
-          playSilentKeepAliveBridge(retryPos, currentRun);
+        if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+          const controller = new AbortController();
+          abortRef.current = controller;
+          void startServerStream(
+            retryPos.pageNumber,
+            retryPos.sentenceIndex,
+            0,
+            currentRun,
+            controller.signal
+          ).then((started) => {
+            if (!started && runIdRef.current === currentRun && isPlayingRef.current) {
+              playSilentKeepAliveBridge(retryPos, currentRun);
+            }
+          });
           return;
         }
         isPlayingRef.current = false;
