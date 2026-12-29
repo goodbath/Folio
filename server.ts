@@ -10,7 +10,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_PROD =
+  process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
 
 const ALLOWED_NEURAL_VOICES: ReadonlySet<string> = new Set([
   'en-AU-NatashaNeural',
@@ -90,15 +91,23 @@ function setCachedClip(key: string, clip: SynthesizedClip): void {
   serverClipCache.set(key, clip);
 }
 
-// Gentle FIFO concurrency limiter to prevent upstream throttling during rapid buffering
-const MAX_CONCURRENT_SYNTHS = 3;
+// Priority FIFO concurrency limiter so live-stream audio jumps ahead of background prefetches
+const MAX_CONCURRENT_SYNTHS = 5;
 let activeSynths = 0;
-const synthWaitQueue: Array<() => void> = [];
+const highPriorityQueue: Array<() => void> = [];
+const normalPriorityQueue: Array<() => void> = [];
 
-async function withSynthSlot<T>(fn: () => Promise<T>): Promise<T> {
+async function withSynthSlot<T>(
+  fn: () => Promise<T>,
+  priority: 'high' | 'normal' = 'normal'
+): Promise<T> {
   if (activeSynths >= MAX_CONCURRENT_SYNTHS) {
     await new Promise<void>((resolve) => {
-      synthWaitQueue.push(resolve);
+      if (priority === 'high') {
+        highPriorityQueue.push(resolve);
+      } else {
+        normalPriorityQueue.push(resolve);
+      }
     });
   }
   activeSynths += 1;
@@ -106,7 +115,7 @@ async function withSynthSlot<T>(fn: () => Promise<T>): Promise<T> {
     return await fn();
   } finally {
     activeSynths -= 1;
-    const next = synthWaitQueue.shift();
+    const next = highPriorityQueue.shift() ?? normalPriorityQueue.shift();
     if (next) next();
   }
 }
@@ -115,13 +124,29 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function synthesizeOnce(voice: string, text: string): Promise<SynthesizedClip> {
+async function synthesizeOnce(
+  voice: string,
+  text: string,
+  hardTimeoutMs = 15000
+): Promise<SynthesizedClip> {
   const tts = new MsEdgeTTS({
-    connectionTimeoutMs: 10000,
-    synthesisTimeoutMs: 20000,
+    connectionTimeoutMs: Math.min(8000, hardTimeoutMs),
+    synthesisTimeoutMs: hardTimeoutMs,
   });
 
-  try {
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutHandle = setTimeout(() => {
+      try {
+        tts.close();
+      } catch {
+        // Ignore close race
+      }
+      reject(new Error(`Neural voice request timed out after ${hardTimeoutMs}ms.`));
+    }, hardTimeoutMs);
+  });
+
+  const runSynth = async (): Promise<SynthesizedClip> => {
     await tts.setMetadata(
       voice,
       OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
@@ -192,7 +217,12 @@ async function synthesizeOnce(voice: string, text: string): Promise<SynthesizedC
       mimeType: 'audio/mpeg',
       wordBoundaries,
     };
+  };
+
+  try {
+    return await Promise.race([runSynth(), timeoutPromise]);
   } finally {
+    if (timeoutHandle !== null) clearTimeout(timeoutHandle);
     try {
       tts.close();
     } catch {
@@ -201,7 +231,19 @@ async function synthesizeOnce(voice: string, text: string): Promise<SynthesizedC
   }
 }
 
-async function synthesizeWithRetry(voice: string, text: string): Promise<SynthesizedClip> {
+interface SynthOptions {
+  priority?: 'high' | 'normal';
+  maxRetries?: number;
+  retryDelaysMs?: number[];
+  timeoutMs?: number;
+  isCancelled?: () => boolean;
+}
+
+async function synthesizeWithRetry(
+  voice: string,
+  text: string,
+  options?: SynthOptions
+): Promise<SynthesizedClip> {
   const key = `${voice}::${text}`;
   const cached = getCachedClip(key);
   if (cached) return cached;
@@ -209,18 +251,32 @@ async function synthesizeWithRetry(voice: string, text: string): Promise<Synthes
   const existing = inflightSynths.get(key);
   if (existing) return existing;
 
+  const priority = options?.priority ?? 'normal';
+  const retryDelaysMs = options?.retryDelaysMs ?? [350, 900, 1800];
+  const maxRetries = Math.min(options?.maxRetries ?? retryDelaysMs.length, retryDelaysMs.length);
+  const timeoutMs = options?.timeoutMs ?? 15000;
+  const isCancelled = options?.isCancelled;
+
   const job = withSynthSlot(async () => {
-    const retryDelaysMs = [350, 900, 1800];
+    const doubleCheck = getCachedClip(key);
+    if (doubleCheck) return doubleCheck;
+    if (isCancelled?.()) {
+      throw new Error('Stream synthesis cancelled.');
+    }
+
     let lastError: unknown;
 
-    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (isCancelled?.()) {
+        throw new Error('Stream synthesis cancelled.');
+      }
       try {
-        const clip = await synthesizeOnce(voice, text);
+        const clip = await synthesizeOnce(voice, text, timeoutMs);
         setCachedClip(key, clip);
         return clip;
       } catch (err) {
         lastError = err;
-        if (attempt < retryDelaysMs.length) {
+        if (attempt < maxRetries && !isCancelled?.()) {
           await sleep(retryDelaysMs[attempt]);
         }
       }
@@ -229,7 +285,7 @@ async function synthesizeWithRetry(voice: string, text: string): Promise<Synthes
     throw lastError instanceof Error
       ? lastError
       : new Error('Unable to generate neural audio.');
-  });
+  }, priority);
 
   inflightSynths.set(key, job);
   try {
@@ -366,7 +422,7 @@ interface StreamSession {
 const MAX_STREAM_SESSIONS = 24;
 const MAX_STREAM_SEGMENTS = 1500;
 const STREAM_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
-const STREAM_PREFETCH_WINDOW = 3;
+const STREAM_PREFETCH_WINDOW = 4;
 const streamSessions = new Map<string, StreamSession>();
 
 function pruneStreamSessions(): void {
@@ -388,14 +444,21 @@ function pruneStreamSessions(): void {
 
 async function synthesizeTrimmedSegment(
   voice: string,
-  text: string
+  text: string,
+  isCancelled?: () => boolean
 ): Promise<{
   buffer: Buffer;
   durationMs: number;
   wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
 }> {
   try {
-    const clip = await synthesizeWithRetry(voice, text);
+    const clip = await synthesizeWithRetry(voice, text, {
+      priority: 'high',
+      maxRetries: 2,
+      retryDelaysMs: [250, 650],
+      timeoutMs: 10000,
+      isCancelled,
+    });
     const raw = Buffer.from(clip.audioBase64, 'base64');
     const trimmed = trimMp3BufferTrailingSilence(raw, clip.wordBoundaries, NATURAL_STREAM_TAIL_MS);
     return {
@@ -404,8 +467,10 @@ async function synthesizeTrimmedSegment(
       wordBoundaries: clip.wordBoundaries,
     };
   } catch (err: unknown) {
-    console.error('[StreamTTS] skipping failed segment:', err instanceof Error ? err.message : err);
-    const silence = createSilentMp3Buffer(480);
+    if (!isCancelled?.()) {
+      console.error('[StreamTTS] skipping failed segment:', err instanceof Error ? err.message : err);
+    }
+    const silence = createSilentMp3Buffer(360);
     return {
       buffer: silence.buffer,
       durationMs: silence.durationMs,
@@ -416,6 +481,10 @@ async function synthesizeTrimmedSegment(
 
 const app = express();
 app.use(express.json({ limit: '6mb' }));
+
+app.get('/healthz', (_req, res) => {
+  res.status(200).json({ ok: true });
+});
 
 app.post('/api/neural-tts', async (req, res) => {
   const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
@@ -499,9 +568,15 @@ app.post('/api/tts/stream-session', (req, res) => {
   };
   streamSessions.set(id, session);
 
-  // Warm the first 2 clips immediately so the audio element starts speaking fast
+  // Warm the first 2 clips immediately with high priority so the audio element starts speaking fast
   for (let i = 0; i < Math.min(2, segments.length); i++) {
-    void synthesizeWithRetry(voice, segments[i].text).catch(() => {
+    void synthesizeWithRetry(voice, segments[i].text, {
+      priority: 'high',
+      maxRetries: 1,
+      retryDelaysMs: [250],
+      timeoutMs: 10000,
+      isCancelled: () => session.stopped,
+    }).catch(() => {
       // Stream handler retries or bridges safely if needed
     });
   }
@@ -547,7 +622,7 @@ app.head('/api/tts/stream/:sessionId', (req, res) => {
   }
   session.lastAccessAt = Date.now();
   res.setHeader('Content-Type', 'audio/mpeg');
-  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'no-store, no-transform');
   res.status(200).end();
 });
@@ -613,6 +688,7 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     // Never silently restart a progressed stream from segment 0 — that causes
     // old pages to loop while the client timeline marches forward.
     // Signal 410 Gone so the client starts a fresh stream from its current heard sentence.
+    console.warn(`[StreamTTS] 410 non-range restart rejected for session ${session.id} (timeline=${session.timeline.length})`);
     res.status(410).json({ error: 'Stream expired. Restart from current position.' });
     return;
   } else if (!session.hasStarted) {
@@ -622,7 +698,8 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     session.totalBytesEmitted = 0;
   }
 
-  if (startIndex >= session.segments.length && session.done) {
+  if (startIndex >= session.segments.length) {
+    session.done = true;
     res.status(204).end();
     return;
   }
@@ -637,13 +714,16 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     res.status(200);
   }
   res.setHeader('Content-Type', 'audio/mpeg');
-  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'no-store, no-transform');
   res.setHeader('X-Accel-Buffering', 'no');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
   let clientClosed = false;
+  const isRunCancelled = () =>
+    clientClosed || res.destroyed || session.stopped || session.activeStreamId !== streamRunId;
+
   const onClose = () => {
     if (!res.writableEnded) {
       clientClosed = true;
@@ -660,10 +740,12 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
       const done = () => {
         res.off('drain', done);
         res.off('close', done);
+        res.off('error', done);
         resolve();
       };
       res.once('drain', done);
       res.once('close', done);
+      res.once('error', done);
     });
 
   const prefetched = new Map<
@@ -680,7 +762,7 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     for (let j = fromIdx; j < endIdx; j++) {
       if (!prefetched.has(j)) {
         const seg = session.segments[j];
-        prefetched.set(j, synthesizeTrimmedSegment(session.voice, seg.text));
+        prefetched.set(j, synthesizeTrimmedSegment(session.voice, seg.text, isRunCancelled));
       }
     }
   };
@@ -688,18 +770,19 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
   try {
     schedulePrefetch(startIndex);
     for (let i = startIndex; i < session.segments.length; i++) {
-      if (clientClosed || res.destroyed || session.stopped || session.activeStreamId !== streamRunId) {
+      if (isRunCancelled()) {
         break;
       }
       session.lastAccessAt = Date.now();
       schedulePrefetch(i + 1);
 
       const seg = session.segments[i];
-      const job = prefetched.get(i) ?? synthesizeTrimmedSegment(session.voice, seg.text);
+      const job =
+        prefetched.get(i) ?? synthesizeTrimmedSegment(session.voice, seg.text, isRunCancelled);
       const result = await job;
       prefetched.delete(i);
 
-      if (clientClosed || res.destroyed || session.stopped || session.activeStreamId !== streamRunId) {
+      if (isRunCancelled()) {
         break;
       }
 
@@ -802,9 +885,14 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Spoken Folio server running at http://localhost:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Spoken Folio server running at http://localhost:${PORT} (mode=${IS_PROD ? 'production' : 'development'})`
+    );
   });
+  // Match Render's load balancer idle timeouts to avoid premature 502s and dropped audio streams
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
 }
 
 startServer();
