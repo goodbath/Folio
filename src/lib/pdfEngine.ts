@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { BookPage } from '../types/book';
 import { buildBookPage } from './textParser';
+import { repairPdfLigatures } from './textRepair';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -37,15 +38,70 @@ function reconstructParagraphs(items: RawTextItem[]): Array<{ text: string; isHe
   const filtered = items.filter((item) => item.str.trim().length > 0);
   if (filtered.length === 0) return [];
 
-  // Estimate median body font size on this page for heading detection
+  // Estimate median body font size on this page for heading and drop-cap detection
   const sizes = filtered
     .map((item) => Math.round(item.fontSize * 10) / 10)
     .filter((s) => s > 4)
     .sort((a, b) => a - b);
   const medianFont = sizes.length > 0 ? sizes[Math.floor(sizes.length / 2)] : 12;
 
+  // Detect and reattach oversized drop-cap letters (e.g. tall "W" next to "e all know...")
+  // so they join the top line of their paragraph instead of merging into line 2 as a heading.
+  const workingItems: RawTextItem[] = filtered.map((item) => ({ ...item }));
+  const consumedIndices = new Set<number>();
+
+  for (let i = 0; i < workingItems.length; i++) {
+    const cap = workingItems[i];
+    const capText = cap.str.trim();
+    if (!/^[A-Z]$/.test(capText)) continue;
+    if (cap.fontSize < medianFont * 1.65) continue;
+
+    const capRight = cap.x + Math.max(cap.width, cap.fontSize * 0.45);
+    const overlapping: Array<{ idx: number; item: RawTextItem }> = [];
+
+    for (let j = 0; j < workingItems.length; j++) {
+      if (j === i || consumedIndices.has(j)) continue;
+      const other = workingItems[j];
+      if (other.fontSize >= medianFont * 1.45) continue;
+      const toTheRight =
+        other.x >= cap.x + Math.max(2, cap.width * 0.35) &&
+        other.x - capRight <= medianFont * 3.5;
+      const verticalOverlap =
+        other.y >= cap.y - medianFont * 0.55 &&
+        other.y <= cap.y + cap.fontSize * 1.35;
+      if (toTheRight && verticalOverlap) {
+        overlapping.push({ idx: j, item: other });
+      }
+    }
+
+    if (overlapping.length === 0) continue;
+
+    // Pick the topmost, leftmost overlapping body item (line 1 beside the drop cap)
+    overlapping.sort((a, b) => {
+      const yDiff = b.item.y - a.item.y;
+      if (Math.abs(yDiff) > Math.max(3, medianFont * 0.45)) return yDiff;
+      return a.item.x - b.item.x;
+    });
+
+    const topTarget = overlapping[0].item;
+    const topText = topTarget.str.trimStart();
+    const hasLowercaseContinuation = /^[a-z]/.test(topText);
+    const distinctLineCount = new Set(
+      overlapping.map((o) => Math.round(o.item.y / Math.max(4, medianFont * 0.6)))
+    ).size;
+
+    if (hasLowercaseContinuation || distinctLineCount >= 2) {
+      const gap = topTarget.x - capRight;
+      const joinWithoutSpace = hasLowercaseContinuation || gap <= medianFont * 0.65;
+      topTarget.str = joinWithoutSpace ? `${capText}${topText}` : `${capText} ${topText}`;
+      consumedIndices.add(i);
+    }
+  }
+
+  const normalizedItems = workingItems.filter((_, idx) => !consumedIndices.has(idx));
+
   // Group items into visual lines by similar Y baseline (PDF origin is bottom-left)
-  const sorted = [...filtered].sort((a, b) => {
+  const sorted = [...normalizedItems].sort((a, b) => {
     const yDiff = b.y - a.y;
     if (Math.abs(yDiff) > Math.max(3, medianFont * 0.45)) {
       return yDiff;
@@ -102,7 +158,7 @@ function reconstructParagraphs(items: RawTextItem[]): Array<{ text: string; isHe
   let currentHeading = false;
 
   const flush = () => {
-    const trimmed = currentText.replace(/\s+/g, ' ').trim();
+    const trimmed = repairPdfLigatures(currentText.replace(/\s+/g, ' ').trim());
     if (trimmed) {
       paragraphs.push({ text: trimmed, isHeading: currentHeading });
     }
@@ -212,7 +268,7 @@ export async function parsePdfFile(
         const tx = item.transform;
         const fontSize = Math.hypot(tx[0], tx[1]) || item.height || 12;
         rawItems.push({
-          str: item.str,
+          str: repairPdfLigatures(item.str),
           x: tx[4],
           y: tx[5],
           width: item.width,

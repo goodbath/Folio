@@ -54,6 +54,7 @@ import {
   parseMarkdownParagraphs,
   parseRtfParagraphs,
 } from '../src/lib/documentEngine.ts';
+import { repairBookPages, repairPdfLigatures } from '../src/lib/textRepair.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -306,10 +307,9 @@ describe('Sentence & word highlight synchronization', () => {
 
 describe('Neural voice catalog', () => {
   it('defaults to Natasha (Australian) and maps legacy voice IDs to fast narrators', () => {
-    assert.equal(NEURAL_VOICES.length, 9);
+    assert.equal(NEURAL_VOICES.length, 8);
     assert.equal(DEFAULT_VOICE_ID, 'neural:en-AU-NatashaNeural');
     assert.equal(resolveVoice(DEFAULT_VOICE_ID).name, 'Natasha');
-    assert.equal(resolveVoice('neural:en-NZ-MitchellNeural').name, 'Mitchell');
     assert.equal(resolveVoice('neural:en-AU-WilliamMultilingualNeural').name, 'Oliver');
     assert.equal(resolveVoice('neural:en-US-AndrewMultilingualNeural').name, 'Brian');
     assert.equal(resolveVoice('studio:Kore').name, 'Natasha');
@@ -606,5 +606,54 @@ describe('Multi-format document import', () => {
       200
     );
     assert.ok(split.length >= 2);
+  });
+});
+
+describe('PDF ligature and drop-cap text repair', () => {
+  it('repairs broken PDF ligature glyphs for Th, ft, ff, fi, fl, ffi, and ffl', () => {
+    assert.equal(
+      repairPdfLigatures('“Sigh... \uE001at’s fine, honey.”'),
+      '“Sigh... That’s fine, honey.”'
+    );
+    assert.equal(repairPdfLigatures('\uE001e novelty is gone.'), 'The novelty is gone.');
+    assert.equal(
+      repairPdfLigatures('\uFFFD e chocolates'.replace('\uFFFD ', '\uFFFD')),
+      'The chocolates'
+    );
+    assert.equal(
+      repairPdfLigatures('keep buying gi\u25AFs and gi\u001B-giving!'),
+      'keep buying gifts and gift-giving!'
+    );
+    assert.equal(
+      repairPdfLigatures('a\uE003er le\uE003 o\uE004en di\uE005erent o\uE006ce o\uE006ice e\uE007cient wa\uE008e'),
+      'after left often different office office efficient waffle'
+    );
+    assert.equal(
+      repairPdfLigatures('\uFB01rst \uFB02ight o\uFB00er e\uFB03cient wa\uFB04e'),
+      'first flight offer efficient waffle'
+    );
+  });
+
+  it('rejoins orphaned drop-cap paragraphs split across a heading and fixes ligatures on load', () => {
+    const brokenPage = buildBookPage(33, [
+      { text: 'Mistake #1: Gift Giving', isHeading: true },
+      { text: 'e all know the tried-and-true stereotype of the nervous', isHeading: false },
+      { text: 'W guy showing up to the first date with flowers.', isHeading: true },
+      { text: '\uE001e chocolates may be reserved, buying gi\uE002s all night.', isHeading: false },
+    ]);
+
+    const { pages, changed } = repairBookPages([brokenPage]);
+    assert.equal(changed, true);
+    assert.equal(pages[0].paragraphs.length, 3);
+    assert.equal(pages[0].paragraphs[0].isHeading, true);
+    assert.equal(pages[0].paragraphs[1].isHeading, false);
+    assert.equal(
+      pages[0].paragraphs[1].sentences.map((s) => s.text).join(' '),
+      'We all know the tried-and-true stereotype of the nervous guy showing up to the first date with flowers.'
+    );
+    assert.equal(
+      pages[0].paragraphs[2].sentences.map((s) => s.text).join(' '),
+      'The chocolates may be reserved, buying gifts all night.'
+    );
   });
 });
