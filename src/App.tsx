@@ -114,7 +114,12 @@ export default function App() {
       return;
     }
     const isPdf = (book.format ?? 'pdf') === 'pdf';
-    const repaired = isPdf ? repairBookPages(stored.pages) : { pages: stored.pages, changed: false };
+    const repaired = isPdf
+      ? repairBookPages(stored.pages, {
+          bookTitle: book.title,
+          bookAuthor: book.author,
+        })
+      : { pages: stored.pages, changed: false };
     if (repaired.changed) {
       saveImportedBook(book, stored.buffer, repaired.pages).catch(() => {
         // Non-fatal: still show repaired text in this session

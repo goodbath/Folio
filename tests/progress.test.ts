@@ -54,7 +54,11 @@ import {
   parseMarkdownParagraphs,
   parseRtfParagraphs,
 } from '../src/lib/documentEngine.ts';
-import { repairBookPages, repairPdfLigatures } from '../src/lib/textRepair.ts';
+import {
+  repairBookPages,
+  repairPdfLigatures,
+  stripRunningHeadersAndFooters,
+} from '../src/lib/textRepair.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -654,6 +658,48 @@ describe('PDF ligature and drop-cap text repair', () => {
     assert.equal(
       pages[0].paragraphs[2].sentences.map((s) => s.text).join(' '),
       'The chocolates may be reserved, buying gifts all night.'
+    );
+  });
+
+  it('strips running book-title headers, repeated chapter headers, and footer page numbers', () => {
+    const samplePages = [
+      buildBookPage(1, [
+        { text: 'The Dead Bedroom Fix', isHeading: true },
+        { text: 'Introduction to the book.', isHeading: false },
+      ]),
+      buildBookPage(2, [
+        { text: 'THE DEAD BEDROOM FIX', isHeading: true },
+        { text: 'Mistake #1: Gift Giving', isHeading: true },
+        { text: 'First body sentence on page two.', isHeading: false },
+        { text: '— 22 —', isHeading: false },
+      ]),
+      buildBookPage(3, [
+        { text: 'THE COMMON MISTAKES', isHeading: true },
+        { text: 'You just want everyone to be happy.', isHeading: false },
+        { text: '— 35 —', isHeading: false },
+      ]),
+      buildBookPage(4, [
+        { text: 'THE COMMON MISTAKES', isHeading: true },
+        { text: 'Second paragraph under the same running header.', isHeading: false },
+      ]),
+    ];
+
+    const { pages, changed } = stripRunningHeadersAndFooters(samplePages, {
+      bookTitle: 'The Dead Bedroom Fix',
+    });
+
+    assert.equal(changed, true);
+    // Page 1 title is preserved
+    assert.equal(pages[0].paragraphs[0].sentences[0].text, 'The Dead Bedroom Fix');
+    // Page 2 drops running title and footer page number, keeps real chapter heading
+    assert.equal(pages[1].paragraphs[0].sentences[0].text, 'Mistake #1: Gift Giving');
+    assert.equal(pages[1].paragraphs.length, 2);
+    // Pages 3 and 4 drop repeated ALL-CAPS running header and page number
+    assert.equal(pages[2].paragraphs[0].sentences[0].text, 'You just want everyone to be happy.');
+    assert.equal(pages[2].paragraphs.length, 1);
+    assert.equal(
+      pages[3].paragraphs[0].sentences[0].text,
+      'Second paragraph under the same running header.'
     );
   });
 });

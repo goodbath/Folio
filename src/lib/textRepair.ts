@@ -115,16 +115,129 @@ export function repairPdfLigatures(input: string): string {
   return out;
 }
 
+function normalizeHeaderText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/^\s*[\d—–\-•·]+(?:\s+|$)/, '')
+    .replace(/(?:\s+|$)[\d—–\-•·]+\s*$/, '')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isMostlyUpperCase(text: string): boolean {
+  const letters = text.replace(/[^A-Za-z]/g, '');
+  if (letters.length < 4) return false;
+  const upper = letters.replace(/[^A-Z]/g, '').length;
+  return upper / letters.length >= 0.85;
+}
+
+function isStandalonePageNumber(text: string): boolean {
+  return /^[\s—–\-•·]*(?:page\s+)?\d{1,5}[\s—–\-•·]*$/i.test(text.trim());
+}
+
+function isLikelyRunningHeaderText(text: string, normTitle: string, normAuthor: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 95) return false;
+  const norm = normalizeHeaderText(trimmed);
+  if (!norm) return false;
+  if (normTitle && norm === normTitle) return true;
+  if (normAuthor && normAuthor.length >= 4 && norm === normAuthor) return true;
+  return false;
+}
+
+export interface RepairBookOptions {
+  bookTitle?: string;
+  bookAuthor?: string;
+}
+
+/**
+ * Strips repeating running headers (such as the book title or chapter name at the top
+ * of every page) and standalone running page numbers (e.g. "— 35 —") so narration flows
+ * continuously without reading page chrome aloud.
+ */
+export function stripRunningHeadersAndFooters(
+  pages: BookPage[],
+  options: RepairBookOptions = {}
+): { pages: BookPage[]; changed: boolean } {
+  if (pages.length < 2) return { pages, changed: false };
+
+  const normTitle = options.bookTitle ? normalizeHeaderText(options.bookTitle) : '';
+  const normAuthor = options.bookAuthor ? normalizeHeaderText(options.bookAuthor) : '';
+
+  // Count how many pages share the exact same short top paragraph (running header detection)
+  const topCounts = new Map<string, number>();
+  for (const page of pages) {
+    if (page.paragraphs.length < 2) continue;
+    const firstText = page.paragraphs[0].sentences.map((s) => s.text).join(' ').trim();
+    if (!firstText || firstText.length > 95) continue;
+    const norm = normalizeHeaderText(firstText);
+    if (!norm || norm.length < 3) continue;
+    topCounts.set(norm, (topCounts.get(norm) ?? 0) + 1);
+  }
+
+  let anyChanged = false;
+  const nextPages = pages.map((page) => {
+    if (page.paragraphs.length < 2) return page;
+
+    const rawParas = page.paragraphs.map((p) => ({
+      text: p.sentences.map((s) => s.text).join(' ').trim(),
+      isHeading: Boolean(p.isHeading),
+    }));
+
+    let pageChanged = false;
+
+    // 1. Strip running header at the very top of the page (keep page 1 title intact)
+    while (rawParas.length >= 2) {
+      const top = rawParas[0];
+      const normTop = normalizeHeaderText(top.text);
+      const count = topCounts.get(normTop) ?? 0;
+
+      const matchesTitleOrAuthor =
+        page.pageNumber > 1 && isLikelyRunningHeaderText(top.text, normTitle, normAuthor);
+      const matchesRepeatedHeader =
+        top.text.length <= 95 &&
+        (count >= 3 || (count >= 2 && pages.length >= 4 && isMostlyUpperCase(top.text)));
+      const matchesTopPageNumber = isStandalonePageNumber(top.text);
+
+      if (matchesTitleOrAuthor || matchesRepeatedHeader || matchesTopPageNumber) {
+        rawParas.shift();
+        pageChanged = true;
+        continue;
+      }
+      break;
+    }
+
+    // 2. Strip standalone page numbers at the bottom of the page (e.g. "— 35 —")
+    while (rawParas.length >= 2 && isStandalonePageNumber(rawParas[rawParas.length - 1].text)) {
+      rawParas.pop();
+      pageChanged = true;
+    }
+
+    if (!pageChanged) return page;
+    anyChanged = true;
+
+    const nextTitle = rawParas.find((p) => p.isHeading)?.text;
+    return buildBookPage(page.pageNumber, rawParas, nextTitle);
+  });
+
+  return { pages: anyChanged ? nextPages : pages, changed: anyChanged };
+}
+
 /**
  * Safely repairs already-imported BookPage[] records loaded from IndexedDB:
  * 1. Fixes missing-glyph PDF ligatures (Th, ft, ff, fi, fl, ffi, ffl).
  * 2. Rejoins orphaned drop-cap paragraphs split by older PDF extraction
  *    (e.g. "e all know..." followed by heading "W guy showing up..." -> "We all know... guy showing up...").
+ * 3. Removes repeating running headers (book title / chapter name) and page numbers.
  */
-export function repairBookPages(pages: BookPage[]): { pages: BookPage[]; changed: boolean } {
+export function repairBookPages(
+  pages: BookPage[],
+  options: RepairBookOptions = {}
+): { pages: BookPage[]; changed: boolean } {
   let anyPageChanged = false;
 
-  const nextPages = pages.map((page) => {
+  const ligatureAndDropCapPages = pages.map((page) => {
     const rawParas = page.paragraphs.map((p) => ({
       text: p.sentences.map((s) => s.text).join(' '),
       isHeading: Boolean(p.isHeading),
@@ -179,5 +292,12 @@ export function repairBookPages(pages: BookPage[]): { pages: BookPage[]; changed
     return buildBookPage(page.pageNumber, mergedParas, fixedTitle);
   });
 
-  return { pages: anyPageChanged ? nextPages : pages, changed: anyPageChanged };
+  const stripped = stripRunningHeadersAndFooters(
+    anyPageChanged ? ligatureAndDropCapPages : pages,
+    options
+  );
+  return {
+    pages: stripped.pages,
+    changed: anyPageChanged || stripped.changed,
+  };
 }

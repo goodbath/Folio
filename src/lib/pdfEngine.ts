@@ -2,7 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { BookPage } from '../types/book';
 import { buildBookPage } from './textParser';
-import { repairPdfLigatures } from './textRepair';
+import { repairPdfLigatures, stripRunningHeadersAndFooters } from './textRepair';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -289,12 +289,17 @@ export async function parsePdfFile(
 
   await loadingTask.destroy();
 
+  const cleaned = stripRunningHeadersAndFooters(pages, {
+    bookTitle: title,
+    bookAuthor: author,
+  });
+
   return {
     title,
     author,
     pageCount: totalPages,
     coverDataUrl,
-    pages,
+    pages: cleaned.pages,
   };
 }
 
