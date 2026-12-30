@@ -84,6 +84,7 @@ interface StreamTimelineApiEntry {
 interface ActiveStreamState {
   sessionId: string;
   partId: number;
+  isHls: boolean;
   bookId: string;
   voiceKey: string;
   startPageNumber: number;
@@ -97,6 +98,19 @@ interface ActiveStreamState {
   lastReportedWord: number;
   lastPollAt: number;
   missingPollCount: number;
+}
+
+function supportsNativeHls(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const probe = document.createElement('audio');
+    return Boolean(
+      probe.canPlayType('application/vnd.apple.mpegurl') ||
+        probe.canPlayType('application/x-mpegURL')
+    );
+  } catch {
+    return false;
+  }
 }
 
 const MEMORY_CACHE_LIMIT = 260;
@@ -1342,10 +1356,13 @@ export function useAudiobookPlayer({
         controller.abort();
       }, TIMELINE_POLL_TIMEOUT_MS);
       try {
-        const response = await fetch(
-          `/api/tts/stream/${stream.sessionId}/timeline?part=${stream.partId}&since=${stream.nextSince}`,
-          { cache: 'no-store', signal: controller.signal }
-        );
+        const timelineUrl = stream.isHls
+          ? `/api/tts/hls/${stream.sessionId}/timeline?since=${stream.nextSince}`
+          : `/api/tts/stream/${stream.sessionId}/timeline?part=${stream.partId}&since=${stream.nextSince}`;
+        const response = await fetch(timelineUrl, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
         if (activeStreamRef.current !== stream) return;
         if (response.status === 404) {
           stream.missingPollCount += 1;
@@ -1440,6 +1457,7 @@ export function useAudiobookPlayer({
       if (segments.length === 0) return false;
 
       const currentVoice = voiceRef.current;
+      const useHls = supportsNativeHls();
       let sessionId = '';
       let totalSegments = segments.length;
 
@@ -1447,7 +1465,11 @@ export function useAudiobookPlayer({
         const response = await fetch('/api/tts/stream-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ voice: currentVoice.voiceKey, segments }),
+          body: JSON.stringify({
+            voice: currentVoice.voiceKey,
+            segments,
+            mode: useHls ? 'hls' : 'stream',
+          }),
           signal,
         });
         if (!response.ok) return false;
@@ -1476,6 +1498,7 @@ export function useAudiobookPlayer({
       const stream: ActiveStreamState = {
         sessionId,
         partId: 1,
+        isHls: useHls,
         bookId: bookIdRef.current,
         voiceKey: currentVoice.voiceKey,
         startPageNumber: pageNumber,
@@ -1495,11 +1518,13 @@ export function useAudiobookPlayer({
       const audio = getOrCreateAudioElement();
       clearPauseSyncTimer();
       switchingSrcRef.current = true;
-      audio.src = `/api/tts/stream/${sessionId}`;
+      audio.src = useHls
+        ? `/api/tts/hls/${sessionId}/index.m3u8`
+        : `/api/tts/stream/${sessionId}`;
       audio.playbackRate = rateRef.current;
       audio.preservesPitch = true;
       watchdogProgressRef.current = {
-        sourceKey: `${sessionId}:p1`,
+        sourceKey: useHls ? `${sessionId}:hls` : `${sessionId}:p1`,
         lastTime: 0,
         lastAdvanceAt: Date.now(),
         progressBaseTime: 0,
@@ -1699,6 +1724,7 @@ export function useAudiobookPlayer({
       // onended/onerror with ZERO await/fetch() gap so iOS never suspends the audio session,
       // and let the server resolve atMs against its own complete timeline!
       const continueStreamSynchronously = (nowMs: number): boolean => {
+        if (stream.isHls) return false;
         if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
         if (stream.missingPollCount >= 2) return false;
 
@@ -2050,7 +2076,11 @@ export function useAudiobookPlayer({
       const track = activeTrackRef.current;
       if (!stream && !track) return;
 
-      const sourceKey = stream ? `${stream.sessionId}:p${stream.partId}` : track!.url;
+      const sourceKey = stream
+        ? stream.isHls
+          ? `${stream.sessionId}:hls`
+          : `${stream.sessionId}:p${stream.partId}`
+        : track!.url;
       const now = Date.now();
       const wd = watchdogProgressRef.current;
 

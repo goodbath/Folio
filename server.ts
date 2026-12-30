@@ -414,6 +414,18 @@ interface StreamPart {
   totalBytesEmitted: number;
 }
 
+interface HlsSegmentEntry {
+  index: number;
+  pageNumber: number;
+  sentenceIndex: number;
+  startWordIndex: number;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
+  buffer?: Buffer;
+}
+
 interface StreamSession {
   id: string;
   voice: string;
@@ -424,6 +436,14 @@ interface StreamSession {
   activeStreamId: number;
   generation: number;
   lastAccessAt: number;
+  // Native Apple HLS EVENT playlist state (iOS locked-screen playback)
+  hlsTimeline: HlsSegmentEntry[];
+  hlsBufferedOrder: number[];
+  hlsNextCursorMs: number;
+  hlsHighestRequestedIdx: number;
+  hlsPumpPromise: Promise<void> | null;
+  hlsDone: boolean;
+  hlsTargetDuration: number;
 }
 
 const MAX_STREAM_SESSIONS = 24;
@@ -431,7 +451,144 @@ const MAX_STREAM_SEGMENTS = 3000;
 const MAX_PARTS_PER_SESSION = 6;
 const STREAM_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const STREAM_PREFETCH_WINDOW = 4;
+const HLS_BUFFER_AHEAD_SEGMENTS = 18;
+const HLS_INITIAL_WAIT_SEGMENTS = 2;
+const HLS_MAX_CACHED_BUFFERS = 48;
+const HLS_DEFAULT_TARGET_DURATION = 30;
 const streamSessions = new Map<string, StreamSession>();
+
+// Builds the 73-byte ID3v2.4 PRIV tag required by RFC 8216 for packed audio (MP3) HLS segments
+// so iOS AVPlayer stitches segments continuously with zero drift or audio glitches.
+const ID3_TIMESTAMP_OWNER = Buffer.from('com.apple.streaming.transportStreamTimestamp\0', 'ascii');
+function createId3TimestampHeader(startMs: number): Buffer {
+  const header = Buffer.alloc(73);
+  // ID3v2.4 header (10 bytes): "ID3", version 4.0, flags 0, syncsafe size 63 (0x3f)
+  header[0] = 0x49; // 'I'
+  header[1] = 0x44; // 'D'
+  header[2] = 0x33; // '3'
+  header[3] = 0x04;
+  header[4] = 0x00;
+  header[5] = 0x00;
+  header[6] = 0x00;
+  header[7] = 0x00;
+  header[8] = 0x00;
+  header[9] = 0x3f;
+  // PRIV frame header (10 bytes): "PRIV", syncsafe size 53 (0x35), flags 0
+  header[10] = 0x50; // 'P'
+  header[11] = 0x52; // 'R'
+  header[12] = 0x49; // 'I'
+  header[13] = 0x56; // 'V'
+  header[14] = 0x00;
+  header[15] = 0x00;
+  header[16] = 0x00;
+  header[17] = 0x35;
+  header[18] = 0x00;
+  header[19] = 0x00;
+  // Owner identifier (45 bytes, null-terminated)
+  ID3_TIMESTAMP_OWNER.copy(header, 20);
+  // 33-bit MPEG 90kHz PTS stored as 8-byte big-endian unsigned integer
+  const pts = BigInt(Math.max(0, Math.round(startMs * 90))) & BigInt('0x1ffffffff');
+  header.writeBigUInt64BE(pts, 65);
+  return header;
+}
+
+function wrapHlsMp3Segment(rawMp3: Buffer, startMs: number): Buffer {
+  return Buffer.concat([createId3TimestampHeader(startMs), rawMp3]);
+}
+
+function cacheHlsBuffer(session: StreamSession, entry: HlsSegmentEntry, buf: Buffer): void {
+  entry.buffer = buf;
+  session.hlsBufferedOrder.push(entry.index);
+  while (session.hlsBufferedOrder.length > HLS_MAX_CACHED_BUFFERS) {
+    const oldestIdx = session.hlsBufferedOrder.shift();
+    if (oldestIdx === undefined) break;
+    const oldEntry = session.hlsTimeline[oldestIdx];
+    if (oldEntry) {
+      oldEntry.buffer = undefined;
+    }
+  }
+}
+
+function ensureHlsBufferAhead(session: StreamSession, minTargetCount?: number): Promise<void> {
+  if (session.stopped || session.hlsDone) return Promise.resolve();
+  if (session.hlsPumpPromise) return session.hlsPumpPromise;
+
+  const run = async () => {
+    try {
+      const prefetched = new Map<
+        number,
+        Promise<{
+          buffer: Buffer;
+          durationMs: number;
+          wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
+        }>
+      >();
+
+      while (!session.stopped && session.hlsTimeline.length < session.segments.length) {
+        const desiredCount = Math.min(
+          session.segments.length,
+          Math.max(
+            minTargetCount ?? 0,
+            session.hlsHighestRequestedIdx + HLS_BUFFER_AHEAD_SEGMENTS
+          )
+        );
+        if (session.hlsTimeline.length >= desiredCount) break;
+
+        const nextIdx = session.hlsTimeline.length;
+        const prefetchEnd = Math.min(desiredCount, nextIdx + STREAM_PREFETCH_WINDOW);
+        for (let j = nextIdx; j < prefetchEnd; j++) {
+          if (!prefetched.has(j)) {
+            const seg = session.segments[j];
+            prefetched.set(
+              j,
+              synthesizeTrimmedSegment(session.voice, seg.text, () => session.stopped)
+            );
+          }
+        }
+
+        const seg = session.segments[nextIdx];
+        const job =
+          prefetched.get(nextIdx) ??
+          synthesizeTrimmedSegment(session.voice, seg.text, () => session.stopped);
+        const result = await job;
+        prefetched.delete(nextIdx);
+        if (session.stopped) break;
+
+        const startMs = session.hlsNextCursorMs;
+        const durationMs = Math.max(120, Math.round(result.durationMs));
+        const endMs = startMs + durationMs;
+        session.hlsNextCursorMs = endMs;
+
+        const segSec = Math.ceil(durationMs / 1000);
+        if (segSec > session.hlsTargetDuration) {
+          session.hlsTargetDuration = segSec;
+        }
+
+        const entry: HlsSegmentEntry = {
+          index: nextIdx,
+          pageNumber: seg.pageNumber,
+          sentenceIndex: seg.sentenceIndex,
+          startWordIndex: seg.startWordIndex,
+          startMs,
+          endMs,
+          durationMs,
+          wordBoundaries: result.wordBoundaries,
+        };
+        cacheHlsBuffer(session, entry, wrapHlsMp3Segment(result.buffer, startMs));
+        session.hlsTimeline.push(entry);
+      }
+
+      if (!session.stopped && session.hlsTimeline.length >= session.segments.length) {
+        session.hlsDone = true;
+      }
+    } finally {
+      session.hlsPumpPromise = null;
+    }
+  };
+
+  session.hlsPumpPromise = run();
+  return session.hlsPumpPromise;
+}
 
 function pruneStreamSessions(): void {
   const now = Date.now();
@@ -579,24 +736,37 @@ app.post('/api/tts/stream-session', (req, res) => {
     activeStreamId: 0,
     generation: 1,
     lastAccessAt: Date.now(),
+    hlsTimeline: [],
+    hlsBufferedOrder: [],
+    hlsNextCursorMs: 0,
+    hlsHighestRequestedIdx: 0,
+    hlsPumpPromise: null,
+    hlsDone: false,
+    hlsTargetDuration: HLS_DEFAULT_TARGET_DURATION,
   };
   streamSessions.set(id, session);
 
-  // Warm the first 2 clips immediately with high priority so the audio element starts speaking fast
-  for (let i = 0; i < Math.min(2, segments.length); i++) {
-    void synthesizeWithRetry(voice, segments[i].text, {
-      priority: 'high',
-      maxRetries: 1,
-      retryDelaysMs: [250],
-      timeoutMs: 10000,
-      isCancelled: () => session.stopped,
-    }).catch(() => {
-      // Stream handler retries or bridges safely if needed
-    });
+  const requestedMode = req.body?.mode === 'hls' ? 'hls' : 'stream';
+  if (requestedMode === 'hls') {
+    // Kick off HLS producer immediately so seg/0..N are ready when AVPlayer fetches index.m3u8
+    void ensureHlsBufferAhead(session, Math.min(HLS_BUFFER_AHEAD_SEGMENTS, segments.length));
+  } else {
+    // Warm the first 2 clips immediately with high priority so the audio element starts speaking fast
+    for (let i = 0; i < Math.min(2, segments.length); i++) {
+      void synthesizeWithRetry(voice, segments[i].text, {
+        priority: 'high',
+        maxRetries: 1,
+        retryDelaysMs: [250],
+        timeoutMs: 10000,
+        isCancelled: () => session.stopped,
+      }).catch(() => {
+        // Stream handler retries or bridges safely if needed
+      });
+    }
   }
 
   res.setHeader('Cache-Control', 'no-store');
-  res.status(200).json({ sessionId: id, totalSegments: segments.length, partId: 1 });
+  res.status(200).json({ sessionId: id, totalSegments: segments.length, partId: 1, mode: requestedMode });
 });
 
 app.post('/api/tts/stream-session/:sessionId/stop', (req, res) => {
@@ -938,6 +1108,168 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
   }
 
   await serveStreamPart(req, res, session, part);
+});
+
+// ---- Native Apple HLS EVENT playlist endpoints (runs 100% inside iOS mediaserverd when locked) ----
+app.get('/api/tts/hls/:sessionId/index.m3u8', async (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session || session.stopped) {
+    res.status(404).send('#EXTM3U\n#EXT-X-ENDLIST\n');
+    return;
+  }
+  session.lastAccessAt = Date.now();
+
+  const minInitial = Math.min(HLS_INITIAL_WAIT_SEGMENTS, session.segments.length);
+  if (session.hlsTimeline.length < minInitial) {
+    void ensureHlsBufferAhead(session, minInitial);
+    const waitStart = Date.now();
+    while (!session.stopped && session.hlsTimeline.length < minInitial && Date.now() - waitStart < 15000) {
+      await sleep(60);
+    }
+  } else {
+    // Keep buffer well ahead while AVPlayer keeps polling on the locked screen
+    void ensureHlsBufferAhead(session);
+  }
+
+  if (session.stopped) {
+    res.status(404).send('#EXTM3U\n#EXT-X-ENDLIST\n');
+    return;
+  }
+
+  const lines: string[] = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    `#EXT-X-TARGETDURATION:${session.hlsTargetDuration}`,
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-PLAYLIST-TYPE:EVENT',
+    '#EXT-X-START:TIME-OFFSET=0,PRECISE=YES',
+  ];
+
+  for (const entry of session.hlsTimeline) {
+    const durSec = Math.max(0.12, entry.durationMs / 1000).toFixed(3);
+    lines.push(`#EXTINF:${durSec},`);
+    lines.push(`/api/tts/hls/${session.id}/seg/${entry.index}.mp3`);
+  }
+
+  if (session.hlsDone) {
+    lines.push('#EXT-X-ENDLIST');
+  }
+
+  const body = `${lines.join('\n')}\n`;
+  res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Content-Length', String(Buffer.byteLength(body, 'utf8')));
+  res.status(200).send(body);
+});
+
+app.head('/api/tts/hls/:sessionId/index.m3u8', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session || session.stopped) {
+    res.status(404).end();
+    return;
+  }
+  session.lastAccessAt = Date.now();
+  res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.status(200).end();
+});
+
+app.get('/api/tts/hls/:sessionId/seg/:segIndex.mp3', async (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session || session.stopped) {
+    res.status(404).end();
+    return;
+  }
+  const idx = Number(req.params.segIndex);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= session.segments.length) {
+    res.status(404).end();
+    return;
+  }
+
+  session.lastAccessAt = Date.now();
+  session.hlsHighestRequestedIdx = Math.max(session.hlsHighestRequestedIdx, idx);
+
+  if (idx >= session.hlsTimeline.length) {
+    const waitStart = Date.now();
+    void ensureHlsBufferAhead(session, idx + HLS_BUFFER_AHEAD_SEGMENTS);
+    while (!session.stopped && idx >= session.hlsTimeline.length && Date.now() - waitStart < 15000) {
+      await sleep(80);
+    }
+  } else {
+    void ensureHlsBufferAhead(session);
+  }
+
+  const entry = session.hlsTimeline[idx];
+  if (!entry || session.stopped) {
+    res.status(503).end();
+    return;
+  }
+
+  let segBuffer = entry.buffer;
+  if (!segBuffer) {
+    // Evicted older segment (e.g., user scrubbed backwards): rebuild cleanly with identical PTS
+    const seg = session.segments[idx];
+    const rebuilt = await synthesizeTrimmedSegment(session.voice, seg.text, () => session.stopped);
+    if (session.stopped) {
+      res.status(404).end();
+      return;
+    }
+    segBuffer = wrapHlsMp3Segment(rebuilt.buffer, entry.startMs);
+    cacheHlsBuffer(session, entry, segBuffer);
+  }
+
+  const totalLen = segBuffer.length;
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  const match = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+
+  if (match) {
+    const start = Math.max(0, Number(match[1]) || 0);
+    const end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
+    if (start >= totalLen || end < start) {
+      res.setHeader('Content-Range', `bytes */${totalLen}`);
+      res.status(416).end();
+      return;
+    }
+    const slice = segBuffer.subarray(start, end + 1);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${totalLen}`);
+    res.setHeader('Content-Length', String(slice.length));
+    res.status(206).end(slice);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(totalLen));
+  res.status(200).end(segBuffer);
+});
+
+app.get('/api/tts/hls/:sessionId/timeline', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ error: 'Stream session not found.' });
+    return;
+  }
+  session.lastAccessAt = Date.now();
+  const sinceRaw = Number(req.query.since);
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({
+    partId: 1,
+    generation: session.generation,
+    done: session.hlsDone,
+    totalSegments: session.segments.length,
+    nextIndex: session.hlsTimeline.length,
+    entries: session.hlsTimeline.slice(since).map((entry) => ({
+      pageNumber: entry.pageNumber,
+      sentenceIndex: entry.sentenceIndex,
+      startWordIndex: entry.startWordIndex,
+      startMs: entry.startMs,
+      endMs: entry.endMs,
+      wordBoundaries: entry.wordBoundaries,
+    })),
+  });
 });
 
 async function startServer() {
