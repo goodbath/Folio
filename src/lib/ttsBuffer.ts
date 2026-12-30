@@ -92,7 +92,7 @@ export interface StreamSegmentPayload {
   text: string;
 }
 
-export const MAX_STREAM_SEGMENTS = 1500;
+export const MAX_STREAM_SEGMENTS = 3000;
 
 /**
  * Collects the starting sentence (sliced from startWordIndex if mid-sentence)

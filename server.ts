@@ -405,22 +405,30 @@ interface StreamTimelineEntry {
   wordBoundaries: Array<{ offsetMs: number; durationMs: number; text: string }>;
 }
 
+interface StreamPart {
+  partId: number;
+  startIndex: number;
+  timeline: StreamTimelineEntry[];
+  done: boolean;
+  hasStarted: boolean;
+  totalBytesEmitted: number;
+}
+
 interface StreamSession {
   id: string;
   voice: string;
   segments: StreamSegmentInput[];
-  timeline: StreamTimelineEntry[];
-  done: boolean;
+  parts: Map<number, StreamPart>;
+  currentPartId: number;
   stopped: boolean;
   activeStreamId: number;
   generation: number;
-  hasStarted: boolean;
-  totalBytesEmitted: number;
   lastAccessAt: number;
 }
 
 const MAX_STREAM_SESSIONS = 24;
-const MAX_STREAM_SEGMENTS = 1500;
+const MAX_STREAM_SEGMENTS = 3000;
+const MAX_PARTS_PER_SESSION = 6;
 const STREAM_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const STREAM_PREFETCH_WINDOW = 4;
 const streamSessions = new Map<string, StreamSession>();
@@ -553,17 +561,23 @@ app.post('/api/tts/stream-session', (req, res) => {
 
   pruneStreamSessions();
   const id = crypto.randomBytes(12).toString('hex');
+  const firstPart: StreamPart = {
+    partId: 1,
+    startIndex: 0,
+    timeline: [],
+    done: false,
+    hasStarted: false,
+    totalBytesEmitted: 0,
+  };
   const session: StreamSession = {
     id,
     voice,
     segments,
-    timeline: [],
-    done: false,
+    parts: new Map([[1, firstPart]]),
+    currentPartId: 1,
     stopped: false,
     activeStreamId: 0,
     generation: 1,
-    hasStarted: false,
-    totalBytesEmitted: 0,
     lastAccessAt: Date.now(),
   };
   streamSessions.set(id, session);
@@ -582,7 +596,7 @@ app.post('/api/tts/stream-session', (req, res) => {
   }
 
   res.setHeader('Cache-Control', 'no-store');
-  res.status(200).json({ sessionId: id, totalSegments: segments.length });
+  res.status(200).json({ sessionId: id, totalSegments: segments.length, partId: 1 });
 });
 
 app.post('/api/tts/stream-session/:sessionId/stop', (req, res) => {
@@ -595,48 +609,35 @@ app.post('/api/tts/stream-session/:sessionId/stop', (req, res) => {
   res.status(204).end();
 });
 
-app.get('/api/tts/stream/:sessionId/timeline', (req, res) => {
-  const session = streamSessions.get(req.params.sessionId);
-  if (!session) {
-    res.status(404).json({ error: 'Stream session not found.' });
-    return;
+function pruneSessionParts(session: StreamSession): void {
+  while (session.parts.size > MAX_PARTS_PER_SESSION) {
+    const oldestKey = session.parts.keys().next().value;
+    if (oldestKey === undefined || oldestKey === session.currentPartId) break;
+    session.parts.delete(oldestKey);
   }
-  session.lastAccessAt = Date.now();
-  const sinceRaw = Number(req.query.since);
-  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
-  res.setHeader('Cache-Control', 'no-store');
-  res.status(200).json({
-    generation: session.generation,
-    done: session.done,
-    totalSegments: session.segments.length,
-    nextIndex: session.timeline.length,
-    entries: session.timeline.slice(since),
-  });
-});
+}
 
-app.head('/api/tts/stream/:sessionId', (req, res) => {
-  const session = streamSessions.get(req.params.sessionId);
-  if (!session) {
-    res.status(404).end();
-    return;
+function resolveResumeStartIndex(prevPart: StreamPart | undefined, atMs: number, maxSegments: number): number {
+  if (!prevPart) return 0;
+  const tl = prevPart.timeline;
+  if (tl.length === 0) {
+    return Math.max(0, Math.min(maxSegments, prevPart.startIndex));
   }
-  session.lastAccessAt = Date.now();
-  res.setHeader('Content-Type', 'audio/mpeg');
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'no-store, no-transform');
-  res.status(200).end();
-});
-
-app.get('/api/tts/stream/:sessionId', async (req, res) => {
-  const session = streamSessions.get(req.params.sessionId);
-  if (!session || session.stopped) {
-    res.status(404).json({ error: 'Stream session not found.' });
-    return;
+  const safeMs = Number.isFinite(atMs) && atMs > 0 ? atMs : 0;
+  for (let idx = 0; idx < tl.length; idx++) {
+    const entry = tl[idx];
+    if (safeMs < entry.endMs) {
+      const segDuration = Math.max(1, entry.endMs - entry.startMs);
+      const elapsed = Math.max(0, safeMs - entry.startMs);
+      const advance = elapsed >= Math.max(400, segDuration * 0.55) ? 1 : 0;
+      return Math.max(0, Math.min(maxSegments, prevPart.startIndex + idx + advance));
+    }
   }
-  session.lastAccessAt = Date.now();
+  // Heard past the last recorded entry in prevPart — resume at the very next unemitted segment
+  return Math.max(0, Math.min(maxSegments, prevPart.startIndex + tl.length));
+}
 
-  // Parse optional Range header. iOS Safari AVPlayer sends bytes=0-1 to probe,
-  // and may send bytes=START- when reconnecting after a brief stall or screen lock.
+function handleRangeProbe(req: express.Request, res: express.Response): boolean {
   const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
   if (rangeHeader === 'bytes=0-1') {
     res.status(206);
@@ -645,9 +646,20 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     res.setHeader('Content-Length', '2');
     res.setHeader('Cache-Control', 'no-store, no-transform');
     res.end(Buffer.from([0xff, 0xf3]));
-    return;
+    return true;
   }
+  return false;
+}
 
+async function serveStreamPart(
+  req: express.Request,
+  res: express.Response,
+  session: StreamSession,
+  part: StreamPart
+): Promise<void> {
+  if (handleRangeProbe(req, res)) return;
+
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
   let requestedByteStart = 0;
   let isRangeResume = false;
   const rangeMatch = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
@@ -656,55 +668,52 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     isRangeResume = requestedByteStart > 0;
   }
 
-  // Decide starting segment WITHOUT ever silently restarting from page 0 mid-book.
-  let startIndex = 0;
+  let startIndex = part.startIndex;
   let skipBytesInFirstSegment = 0;
   let cursorMs = 0;
   let cursorByte = 0;
 
-  if (isRangeResume && session.timeline.length > 0) {
-    // Align cleanly to MPEG-2 Layer III 144-byte frame boundary
+  if (isRangeResume && part.timeline.length > 0) {
     const frameAlignedByte = Math.floor(requestedByteStart / 144) * 144;
-    const matchIdx = session.timeline.findIndex(
+    const matchIdx = part.timeline.findIndex(
       (entry) => frameAlignedByte >= entry.startByte && frameAlignedByte < entry.endByte
     );
     if (matchIdx >= 0) {
-      const matched = session.timeline[matchIdx];
-      startIndex = matchIdx;
+      const matched = part.timeline[matchIdx];
+      startIndex = part.startIndex + matchIdx;
       skipBytesInFirstSegment = Math.max(0, frameAlignedByte - matched.startByte);
       cursorMs = matched.startMs;
       cursorByte = matched.startByte;
-    } else if (frameAlignedByte >= session.totalBytesEmitted) {
-      // Resume seamlessly at the very next unstreamed segment
-      startIndex = session.timeline.length;
-      const last = session.timeline[session.timeline.length - 1];
+    } else if (frameAlignedByte >= part.totalBytesEmitted) {
+      startIndex = part.startIndex + part.timeline.length;
+      const last = part.timeline[part.timeline.length - 1];
       cursorMs = last.endMs;
       cursorByte = last.endByte;
     } else {
       res.status(416).end();
       return;
     }
-  } else if (session.hasStarted && session.timeline.length > 2) {
-    // Never silently restart a progressed stream from segment 0 — that causes
-    // old pages to loop while the client timeline marches forward.
-    // Signal 410 Gone so the client starts a fresh stream from its current heard sentence.
-    console.warn(`[StreamTTS] 410 non-range restart rejected for session ${session.id} (timeline=${session.timeline.length})`);
+  } else if (part.hasStarted && part.timeline.length > 2) {
+    console.warn(
+      `[StreamTTS] 410 non-range restart rejected for session ${session.id} part=${part.partId} (timeline=${part.timeline.length})`
+    );
     res.status(410).json({ error: 'Stream expired. Restart from current position.' });
     return;
-  } else if (!session.hasStarted) {
-    session.hasStarted = true;
-    session.timeline = [];
-    session.done = false;
-    session.totalBytesEmitted = 0;
+  } else if (!part.hasStarted) {
+    part.hasStarted = true;
+    part.timeline = [];
+    part.done = false;
+    part.totalBytesEmitted = 0;
   }
 
   if (startIndex >= session.segments.length) {
-    session.done = true;
+    part.done = true;
     res.status(204).end();
     return;
   }
 
   const streamRunId = ++session.activeStreamId;
+  session.currentPartId = part.partId;
 
   if (isRangeResume) {
     const responseStart = Math.max(0, cursorByte + skipBytesInFirstSegment);
@@ -793,16 +802,17 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
         skipBytesInFirstSegment = 0;
       }
 
-      if (i === session.timeline.length) {
+      const localIdx = i - part.startIndex;
+      if (localIdx === part.timeline.length) {
         const startMs = cursorMs;
         const endMs = startMs + result.durationMs;
         const startByte = cursorByte;
         const endByte = startByte + result.buffer.length;
         cursorMs = endMs;
         cursorByte = endByte;
-        session.totalBytesEmitted = endByte;
+        part.totalBytesEmitted = endByte;
 
-        session.timeline.push({
+        part.timeline.push({
           pageNumber: seg.pageNumber,
           sentenceIndex: seg.sentenceIndex,
           startWordIndex: seg.startWordIndex,
@@ -812,9 +822,9 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
           endByte,
           wordBoundaries: result.wordBoundaries,
         });
-      } else if (i < session.timeline.length) {
-        cursorMs = session.timeline[i].endMs;
-        cursorByte = session.timeline[i].endByte;
+      } else if (localIdx >= 0 && localIdx < part.timeline.length) {
+        cursorMs = part.timeline[localIdx].endMs;
+        cursorByte = part.timeline[localIdx].endByte;
       }
 
       if (chunkToWrite.length > 0) {
@@ -826,7 +836,7 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
     }
 
     if (session.activeStreamId === streamRunId && !session.stopped && !clientClosed) {
-      session.done = true;
+      part.done = true;
     }
   } catch (err: unknown) {
     console.error('[StreamTTS] stream error:', err instanceof Error ? err.message : err);
@@ -837,6 +847,97 @@ app.get('/api/tts/stream/:sessionId', async (req, res) => {
       res.end();
     }
   }
+}
+
+app.get('/api/tts/stream/:sessionId/timeline', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ error: 'Stream session not found.' });
+    return;
+  }
+  session.lastAccessAt = Date.now();
+  const partRaw = Number(req.query.part);
+  const requestedPartId =
+    Number.isFinite(partRaw) && partRaw >= 1 ? Math.floor(partRaw) : session.currentPartId;
+  const part = session.parts.get(requestedPartId) ?? session.parts.get(session.currentPartId);
+  const sinceRaw = Number(req.query.since);
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({
+    partId: part?.partId ?? session.currentPartId,
+    generation: session.generation,
+    done: part?.done ?? false,
+    totalSegments: session.segments.length,
+    nextIndex: part?.timeline.length ?? 0,
+    entries: part ? part.timeline.slice(since) : [],
+  });
+});
+
+app.head('/api/tts/stream/:sessionId', (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session) {
+    res.status(404).end();
+    return;
+  }
+  session.lastAccessAt = Date.now();
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'no-store, no-transform');
+  res.status(200).end();
+});
+
+app.get('/api/tts/stream/:sessionId/resume', async (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session || session.stopped) {
+    res.status(404).json({ error: 'Stream session not found.' });
+    return;
+  }
+  session.lastAccessAt = Date.now();
+
+  if (handleRangeProbe(req, res)) return;
+
+  const partRaw = Number(req.query.r);
+  const partId =
+    Number.isFinite(partRaw) && partRaw >= 2 ? Math.floor(partRaw) : session.currentPartId + 1;
+  let part = session.parts.get(partId);
+  if (!part) {
+    const atMs = Number(req.query.atMs);
+    const prevPart = session.parts.get(session.currentPartId);
+    const nextStartIndex = resolveResumeStartIndex(prevPart, atMs, session.segments.length);
+    part = {
+      partId,
+      startIndex: nextStartIndex,
+      timeline: [],
+      done: false,
+      hasStarted: false,
+      totalBytesEmitted: 0,
+    };
+    session.parts.set(partId, part);
+    session.currentPartId = partId;
+    pruneSessionParts(session);
+    console.info(
+      `[StreamTTS] locked-screen resume session=${session.id} part=${partId} seg=${nextStartIndex}/${session.segments.length} atMs=${Number.isFinite(atMs) ? Math.floor(atMs) : 0}`
+    );
+  }
+
+  await serveStreamPart(req, res, session, part);
+});
+
+app.get('/api/tts/stream/:sessionId', async (req, res) => {
+  const session = streamSessions.get(req.params.sessionId);
+  if (!session || session.stopped) {
+    res.status(404).json({ error: 'Stream session not found.' });
+    return;
+  }
+  session.lastAccessAt = Date.now();
+
+  const part = session.parts.get(1);
+  if (!part) {
+    res.status(410).json({ error: 'Stream expired. Restart from current position.' });
+    return;
+  }
+
+  await serveStreamPart(req, res, session, part);
 });
 
 async function startServer() {

@@ -83,6 +83,7 @@ interface StreamTimelineApiEntry {
 
 interface ActiveStreamState {
   sessionId: string;
+  partId: number;
   bookId: string;
   voiceKey: string;
   startPageNumber: number;
@@ -1342,7 +1343,7 @@ export function useAudiobookPlayer({
       }, TIMELINE_POLL_TIMEOUT_MS);
       try {
         const response = await fetch(
-          `/api/tts/stream/${stream.sessionId}/timeline?since=${stream.nextSince}`,
+          `/api/tts/stream/${stream.sessionId}/timeline?part=${stream.partId}&since=${stream.nextSince}`,
           { cache: 'no-store', signal: controller.signal }
         );
         if (activeStreamRef.current !== stream) return;
@@ -1474,6 +1475,7 @@ export function useAudiobookPlayer({
 
       const stream: ActiveStreamState = {
         sessionId,
+        partId: 1,
         bookId: bookIdRef.current,
         voiceKey: currentVoice.voiceKey,
         startPageNumber: pageNumber,
@@ -1497,7 +1499,7 @@ export function useAudiobookPlayer({
       audio.playbackRate = rateRef.current;
       audio.preservesPitch = true;
       watchdogProgressRef.current = {
-        sourceKey: sessionId,
+        sourceKey: `${sessionId}:p1`,
         lastTime: 0,
         lastAdvanceAt: Date.now(),
         progressBaseTime: 0,
@@ -1682,6 +1684,90 @@ export function useAudiobookPlayer({
         });
       };
 
+      const ensureStreamPolling = () => {
+        if (streamPollTimerRef.current === null) {
+          streamPollTimerRef.current = window.setInterval(() => {
+            if (activeStreamRef.current === stream && !stream.done) {
+              void pollStreamTimeline(stream);
+            }
+          }, 950);
+        }
+      };
+
+      // CRITICAL FOR iOS LOCK-SCREEN PLAYBACK:
+      // Swap audio.src to /resume?atMs=...&r=... and call audio.play() SYNCHRONOUSLY inside
+      // onended/onerror with ZERO await/fetch() gap so iOS never suspends the audio session,
+      // and let the server resolve atMs against its own complete timeline!
+      const continueStreamSynchronously = (nowMs: number): boolean => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+        if (stream.missingPollCount >= 2) return false;
+
+        if (nowMs >= 1500) {
+          reconnectAttemptsRef.current = 0;
+        }
+        if (reconnectAttemptsRef.current >= MAX_AUTO_RECONNECT_ATTEMPTS) {
+          return false;
+        }
+        reconnectAttemptsRef.current += 1;
+
+        const atMs = Math.max(0, Math.floor(nowMs));
+        const nextPartId = stream.partId + 1;
+        stream.partId = nextPartId;
+        stream.timeline = [];
+        stream.nextSince = 0;
+        stream.done = false;
+        stream.missingPollCount = 0;
+        stream.lastPollAt = 0;
+
+        setIsLoadingAudio(true);
+        watchdogProgressRef.current = {
+          sourceKey: `${stream.sessionId}:p${nextPartId}`,
+          lastTime: 0,
+          lastAdvanceAt: Date.now(),
+          progressBaseTime: 0,
+          recovering: false,
+          pausedSince: null,
+        };
+
+        switchingSrcRef.current = true;
+        audio.src = `/api/tts/stream/${stream.sessionId}/resume?atMs=${atMs}&r=${nextPartId}`;
+        audio.playbackRate = rateRef.current;
+        audio.preservesPitch = true;
+        ensureStreamPolling();
+
+        const playPromise = audio.play();
+        if (playPromise) {
+          playPromise
+            .then(() => {
+              switchingSrcRef.current = false;
+              if (
+                runIdRef.current === currentRun &&
+                isPlayingRef.current &&
+                activeStreamRef.current === stream
+              ) {
+                setIsLoadingAudio(false);
+                updateMediaSessionPlaybackState('playing');
+                updateMediaSessionPosition(audio);
+                void pollStreamTimeline(stream);
+                if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+                  rafRef.current = requestAnimationFrame(tickStreamHighlight);
+                }
+              }
+            })
+            .catch((err: unknown) => {
+              switchingSrcRef.current = false;
+              if (err instanceof DOMException && err.name === 'AbortError') return;
+              if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
+              const fallbackPos = {
+                pageNumber: pageNumRef.current,
+                sentenceIndex: sentenceIdxRef.current,
+              };
+              playSilentKeepAliveBridge(fallbackPos, currentRun);
+            });
+        }
+        return true;
+      };
+
       audio.onended = () => {
         if (runIdRef.current !== currentRun || !isPlayingRef.current) return;
         if (activeStreamRef.current !== stream) return;
@@ -1695,6 +1781,28 @@ export function useAudiobookPlayer({
 
         if (finishedAllBuffered) {
           reconnectAttemptsRef.current = 0;
+          const nextAfterBatch = lastEntry
+            ? findNextPlayablePosition(lastEntry.pageNumber, lastEntry.sentenceIndex)
+            : null;
+          if (nextAfterBatch && sleepTimerRef.current !== 'page') {
+            reconnectStreamAt(nextAfterBatch, true);
+            return;
+          }
+          if (lastEntry) {
+            stopActiveServerStream();
+            isPlayingRef.current = false;
+            setIsPlaying(false);
+            setIsLoadingAudio(false);
+            setActiveWordIndex(-1);
+            updateMediaSessionPlaybackState('none');
+            return;
+          }
+        }
+
+        // Mid-book buffer end (e.g., Render/proxy dropped the chunked HTTP response while locked):
+        // continue immediately & synchronously with ZERO async fetch() gap!
+        if (sleepTimerRef.current !== 'page' && continueStreamSynchronously(nowMs)) {
+          return;
         }
 
         const resumeFrom = computeStreamResumePosition(stream, nowMs, {
@@ -1702,8 +1810,6 @@ export function useAudiobookPlayer({
           finishedAll: finishedAllBuffered,
         });
 
-        // If we hit a batch cap (1,500 sentences) or the stream disconnected early mid-book,
-        // seamlessly open the next continuous stream session from the actual heard sentence!
         if (resumeFrom && sleepTimerRef.current !== 'page') {
           reconnectStreamAt(resumeFrom, true);
           return;
@@ -1723,6 +1829,15 @@ export function useAudiobookPlayer({
         clearPauseSyncTimer();
         cancelVisualTimers();
         const nowMs = audio.currentTime * 1000;
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.onLine !== false &&
+          sleepTimerRef.current !== 'page' &&
+          reconnectAttemptsRef.current < 2 &&
+          continueStreamSynchronously(nowMs)
+        ) {
+          return;
+        }
         const retryPos = computeStreamResumePosition(stream, nowMs, {
           advanceThresholdRatio: 0.85,
         }) ?? { pageNumber: pageNumRef.current, sentenceIndex: sentenceIdxRef.current };
@@ -1771,6 +1886,7 @@ export function useAudiobookPlayer({
       cancelVisualTimers,
       clearPauseSyncTimer,
       computeStreamResumePosition,
+      findNextPlayablePosition,
       getOrCreateAudioElement,
       playSilentKeepAliveBridge,
       pollStreamTimeline,
@@ -1934,7 +2050,7 @@ export function useAudiobookPlayer({
       const track = activeTrackRef.current;
       if (!stream && !track) return;
 
-      const sourceKey = stream ? stream.sessionId : track!.url;
+      const sourceKey = stream ? `${stream.sessionId}:p${stream.partId}` : track!.url;
       const now = Date.now();
       const wd = watchdogProgressRef.current;
 
